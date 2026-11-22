@@ -57,5 +57,6 @@
 - Skyward Sword HD (`01002DA013484000`) 派生配置不再把 `refine_after_rewrite` 作为必需能力；配置测试通过，但完整 v0 构建和实际启动尚未执行，故问题未宣告解决。
 - Ocarina (`0400486024DEC000`, v131072) GPU 错误仍未修复。已有日志/崩溃画面显示 Metal GPU 停止执行并由 macOS 终止游戏；这是 nxnative 运行问题，不是 Dock 修复的验收项。上游已有相似 GPU hang 报告 #3198、#3164，仍需对照实际修复版本及设备复测。
 - 本轮测试：`tests/test_worker.py` 32/32、`tests/test_engine_sync.py` 16/16、`tests/test_derived_profiles.py` 15/15；`git diff --check` 通过。
-- 本轮交付记录对应代码提交和 GitHub issue 链接见下方更新记录。未执行完整游戏构建，也未生成新版 app 发布包。
-- 工具记录：Skills 为 `code-team`、`superpowers:systematic-debugging`、`superpowers:test-driven-development`；GitHub 插件用于查重及开 issue。Graduate 使用 Pi 路由 `agent/deepseek-v3.2(free)`；未使用 MiniMax CLI 或实现类子 agent。精确 token 量及本轮总耗时未统计。
+- 代码提交：`ec3c7c531cf9969e0cde48317ee0795646259760`。GitHub 插件可以查询，但创建 issue 均返回 403（integration 无写权限）；本机未安装 `gh` CLI，所以 issue 尚未进入远程仓库。四份完整 issue 草稿在 `doc/codeplan/LN-2026-11-22-issue-drafts.md`。
+- 未执行完整游戏构建，也未生成新版 app 发布包。Ocarina runtime 的 dmhost 已单独更新并实测 Dock 图标；源码改动仍需随之后的应用构建交付。
+- 工具记录：Skills 为 `code-team`、`superpowers:systematic-debugging`、`superpowers:test-driven-development`；GitHub 插件用于查重和尝试建 issue。Graduate 使用 Pi 路由 `agent/deepseek-v3.2(free)`，90 秒超时未返回总结；未使用 MiniMax CLI 或实现类子 agent。精确 token 量及本轮总耗时未统计。
