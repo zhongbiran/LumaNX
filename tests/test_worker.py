@@ -113,14 +113,18 @@ class WorkerTests(unittest.TestCase):
             with self.assertRaises(Failure):self.quiet(build.install,self.ctx,root,repo,Profile(),'newkey',root/'dmhost',root/'romfs',root/'modules',root/'shaders',None,root/'font')
         self.assertEqual((gdir/'current/sentinel').read_text(),'working')
 
-    def test_16_shader_progress_counts_complete_pairs(self):
-        repo=self.root/'repo';(repo/'dm/gfx/nvn').mkdir(parents=True);(repo/'dm/gfx/nvn/dmsh_chain.h').write_text('#define DMSH_CHAIN "abc"')
+    def test_16_shader_progress_reads_the_engine_progress_file(self):
+        repo=self.root/'repo'/'engine';(repo/'dm/gfx/nvn').mkdir(parents=True);(repo/'dm/gfx/nvn/dmsh_chain.h').write_text('#define DMSH_CHAIN "abc"')
         d=self.root/'profile';d.mkdir();(d/'shader_map.tsv').write_text('x.bin\t0\t1\tkey1\tdata\nx.bin\t0\t1\tkey2\tdata\n')
         class G:
             def table(self,n):return d/n
-        watch=build.ShaderProgress(G(),repo,self.root/'shaders');watch.path.mkdir(parents=True)
-        (watch.path/'key2_b.json').write_text('{}');self.assertEqual(watch()['done'],0)
-        (watch.path/'key2_b.metallib').write_bytes(b'library');self.assertEqual(watch()['done'],1);self.assertEqual(watch()['total'],2)
+        progress=self.root/'repo'/'shader-progress.json';progress.parent.mkdir(parents=True,exist_ok=True)
+        watch=build.ShaderProgress(G(),repo,self.root/'repo'/'cache')
+        self.assertEqual((watch.progress,watch()['done'],watch()['total']),(progress,0,2))
+        watch.progress.write_text(json.dumps({'step':'cache check','done':2,'total':2,'cached':0}))
+        self.assertEqual(watch()['done'],0)
+        watch.progress.write_text(json.dumps({'step':'compiling','done':1,'total':2,'cached':0}))
+        self.assertEqual((watch()['done'],watch()['total']),(1,2))
 
     def test_17_pipeline_records_use_a_persistent_file(self):
         self.ctx.engine=None # Prepared runtimes must not depend on the selected sources.

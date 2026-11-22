@@ -9,18 +9,22 @@ import milestones as ms
 from shader_artifacts import generate_tables, validate_library
 
 class ShaderProgress:
-    """Count only finished reflection/library pairs; do not infer progress from queue order."""
+    """Count the shaders the engine finished; it reports them in the file it writes.
+
+    The engine stages finished shaders in its cache database and leaves only the
+    ones in flight on disk, so the folder cannot tell what is done.
+    """
     def __init__(self,g,repo,cache):
         self.keys=set()
         for line in g.table('shader_map.tsv').read_text().splitlines():
             columns=line.split('\t')
             if len(columns)>4 and (columns[0].endswith('.bin') or columns[0].startswith('main.rodata@')):self.keys.add(columns[3])
-        chain=chain_of(repo,g)
-        self.path=Path(cache)/('b-'+chain)
+        self.progress=Path(repo).parent/'shader-progress.json'
     def __call__(self):
-        names=set(os.listdir(self.path)) if self.path.is_dir() else set()
-        done=sum(k+'_b.json' in names and k+'_b.metallib' in names for k in self.keys)
-        return {'done':done,'total':len(self.keys),'unit':'shaders','step':'编译并验证 Metal 库'}
+        try: p=json.loads(self.progress.read_text())
+        except (OSError,ValueError): p={}
+        if p.get('step')!='compiling': return {'done':0,'total':len(self.keys),'unit':'shaders','step':'编译并验证 Metal 库'}
+        return {'done':p.get('done',0),'total':p.get('total',len(self.keys)),'unit':'shaders','step':'编译并验证 Metal 库'}
 
 class Stages:
     def __init__(self,c,root,graph=None,legacy=None):
@@ -220,6 +224,7 @@ def prepare(c,g,target='macos'):
                 c.emit(message=st.step,done=st.done,total=None if st.est else st.total,unit=st.unit)
         def say(self,msg): c.emit('message',msg)
     up.PROG=Bridge(); up.run=container_runner(c,g)
+    env['DMSH_PROGRESS']=str(root/'shader-progress.json')   # the engine counts the shaders it finishes here
     return root,repo,env,up,gp,key
 
 def compile_host(c,up,repo,env,root,gp):
