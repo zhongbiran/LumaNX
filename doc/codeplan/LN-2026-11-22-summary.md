@@ -68,3 +68,4 @@
 - 本地代码提交 `30141756c54fb9d37dc1d3a88e6d336754efb54c`。GitHub 插件已将代码提交到用户 fork 分支 `fix/game-dock-name`，远端提交 `83097816ac02def3dac935dd849b97bf29d4d50c`。用户 fork 内 PR [#2](https://github.com/zhongbiran/LumaNX/pull/2) 已打开，GitHub 返回 `mergeable: true`。向上游 `Xc1Ym/LumaNX` 创建 PR 被 GitHub 集成以 403 拒绝，因此没有上游 PR。
 - Ocarina 的 GPU 崩溃仍未修；Skyward v1.0.0 完整准备和 Switch 2 安装版封面复验也未做。只做 macOS 最小程序名称测试，没有在真实 Switch 游戏里验证新 wrapper。之前已在实际 Ocarina runtime 验证封面 Dock 图标。
 - 本轮 Skills：`code-team`、`superpowers:systematic-debugging`、`superpowers:test-driven-development`；插件：GitHub。Graduate 角色用 Pi 的 `agent/deepseek-v3.2(free)` 路由尝试 60 秒，超时无总结。没有用 MiniMax 或实现类子 agent；token 数和总耗时未知。
+- 继续尝试把前述问题登记到 GitHub：用户 fork 的 Issues 功能已关闭，创建返回 410；上游仓库的 GitHub 集成没有 issue 写权限，返回 403。没有 issue 被创建；草稿仍在 `doc/codeplan/LN-2026-11-22-issue-drafts.md`。
