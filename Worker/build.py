@@ -261,7 +261,7 @@ def install(c,root,repo,gp,key,host,romfs,modules,shader,aoc=None,font=None):
         if not fontpath: raise Failure('找不到本机系统字体。')
         clone(fontpath,stage/'font/standard.ttf')
         c.run([sys.executable,repo/'dm/tools/make_ext_font.py',stage/'font/nintendo_ext.ttf'],root/'logs/font.log',c.env(gp.id,root))
-    manifest={'schema':1,'gameId':gp.id,'engine':read(root/'identity.json',{}).get('tools',{}).get('engine','external'),'cacheKey':key,'sourceHashes':read(root/'identity.json',{}).get('sources',[]),'chain':chain,'graphics':gp.get('graphics','nvn'),'version':gp.builds()[gp.get('package')]['display'],'inputConfig':read(root/'identity.json',{}).get('tools',{}).get('inputConfig',False),'created':time.time(),'preparationMode':'derived' if own else 'registered','pipeline':read(root/'identity.json',{}).get('pipeline')}
+    manifest={'schema':1,'gameId':gp.id,'engine':read(root/'identity.json',{}).get('tools',{}).get('engine','external'),'cacheKey':key,'sourceHashes':read(root/'identity.json',{}).get('sources',[]),'chain':chain,'graphics':gp.get('graphics','nvn'),'version':gp.builds()[gp.get('package')]['display'],'inputConfig':read(root/'identity.json',{}).get('tools',{}).get('inputConfig',False),'created':time.time(),'preparationMode':'derived' if own else 'registered','pipeline':read(root/'identity.json',{}).get('pipeline'),'hostFeatures':['game-icon-v2']}
     from incremental import runtime_inventory
     manifest['artifacts']=runtime_inventory(c,stage)
     atomic(stage/'manifest.json',manifest)
@@ -472,6 +472,98 @@ def migrate(c):
 # nn::settings::LanguageCode values; no arbitrary host locale or UI language tags.
 GAME_LANGUAGES=frozenset(('ja','en-US','fr','de','it','es','zh-CN','ko','nl','pt','ru','zh-TW','en-GB','fr-CA','es-419','zh-Hans','zh-Hant','pt-BR'))
 
+def _icon_host_inputs(c,g,runtime,manifest):
+    """Load the verified build workspace that produced this runtime."""
+    runtime=contained(c.library,Path(runtime).resolve())
+    game_cache=contained(c.library,c.library/'cache'/g['id'])
+    marker=read(game_cache/'workspace-macos.json',{})
+    name=marker.get('directory')
+    if marker.get('schema')!=1 or not isinstance(name,str) or Path(name).name!=name or name in ('.','..'):
+        raise Failure('找不到此游戏对应的准备记录，无法安全地只更新图标组件。')
+    root=contained(game_cache,game_cache/name)
+    identity=read(root/'identity.json',{})
+    if (not root.is_dir() or root.is_symlink() or identity.get('game')!=g['id'] or identity.get('target')!='macos'
+            or identity.get('tools',{}).get('engineSource')!=(root/'engine/.source-ready').read_text().strip()):
+        raise Failure('游戏准备记录与运行版本不匹配，无法安全地只更新图标组件。')
+    repo=root/'engine'
+    previous=c.private/'engines'/manifest.get('engine','')/'source'
+    ready=read(previous.parent/'ready.json',{})
+    if not previous.is_dir() or ready.get('fingerprint')!=manifest.get('engine'):
+        raise Failure('找不到原运行版本对应的引擎源码，无法安全更新宿主。')
+    from engine import source_files, source_hash
+    if source_hash(previous)!=ready.get('snapshotHash'):
+        raise Failure('原运行版本的引擎源码校验失败，未改动当前游戏。')
+    old={p.relative_to(previous).as_posix():digest(p) for p in source_files(previous)}
+    new={p.relative_to(repo).as_posix():digest(p) for p in source_files(repo)}
+    changed={name for name in old.keys()|new.keys() if old.get(name)!=new.get(name)}
+    allowed={'dm/host/front_mac.m','dm/gfx/nvn/dmsh_chain.h','dm/gfx/tools/dmsh_chain.lock'}
+    setup='        [NSApplication sharedApplication];\n'
+    activate='        [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];\n'
+    icon='''        const char *icon_path = getenv("DM_GAME_ICON");
+        NSString *icon_file = icon_path ? [NSString stringWithUTF8String:icon_path] : nil;
+        if (icon_file.length) {
+            NSImage *game_icon = [[NSImage alloc] initWithContentsOfFile:icon_file];
+            if (game_icon.isValid) NSApp.applicationIconImage = game_icon;
+        }
+'''
+    old_front=(previous/'dm/host/front_mac.m').read_text()
+    expected_before=old_front.replace(setup+activate,setup+icon+activate,1)
+    expected_after=old_front.replace(setup+activate,setup+activate+icon,1)
+    front=repo/'dm/host/front_mac.m';new_front=front.read_text()
+    if (changed-allowed or old_front.count(setup+activate)!=1
+            or new_front not in (expected_before,expected_after)):
+        raise Failure('引擎版本除 Dock 图标补丁外还有其他变化；为保护游戏兼容性，请重新准备游戏。')
+    if new_front==expected_before:
+        front.write_text(expected_after)
+    if chain_of(repo)!=manifest.get('chain'):
+        raise Failure('当前准备目录的着色器链与已安装游戏不同，未改动当前游戏。')
+    game_spec=importlib.util.spec_from_file_location('lumanx_icon_host_game',repo/'dm/games/game.py')
+    game_module=importlib.util.module_from_spec(game_spec);game_spec.loader.exec_module(game_module)
+    game_module.HERE=repo/'dm/games'
+    gp=game_module.load(g['id'])
+    strategy=identity.get('preparation',{})
+    if strategy.get('mode')=='derived':
+        derived=root/'profiles'/g['id']
+        if not derived.is_dir(): raise Failure('找不到游戏使用的派生版本配置。')
+        gp=type(gp)(derived)
+    elif strategy.get('mode')=='registered' and strategy.get('version')!=gp.get('package'):
+        from derived import select_registered
+        gp=select_registered(gp,strategy['version'])
+    display=gp.builds().get(gp.get('package'),{}).get('display')
+    if display!=manifest.get('version'):
+        raise Failure('当前游戏版本与准备目录不一致，未改动当前游戏。')
+    env=c.env(g['id'],root);env['MACOSX_DEPLOYMENT_TARGET']='26.0';env['J']=str(min(os.cpu_count() or 4,8))
+    spec=importlib.util.spec_from_file_location('lumanx_icon_host_engine',repo/'scripts/build_ipa_from_nsp.py')
+    up=importlib.util.module_from_spec(spec);spec.loader.exec_module(up)
+    (root/'logs').mkdir(exist_ok=True)
+    return root,repo,env,up,gp
+
+
+def ensure_game_icon_host(c,g,runtime,cover):
+    """Refresh only dmhost for an older installed runtime; game shaders are untouched."""
+    runtime=contained(c.library,Path(runtime).resolve())
+    cover=contained(c.library,Path(cover).resolve())
+    manifest=read(runtime/'manifest.json',{})
+    if 'game-icon-v2' in manifest.get('hostFeatures',[]): return False
+    c.begin('检查游戏运行版本',1,2)
+    root,repo,env,up,gp=_icon_host_inputs(c,g,runtime,manifest)
+    c.begin('只更新游戏图标组件',2,2)
+    host=compile_host(c,up,repo,env,root,gp)
+    candidate=runtime/'dmhost.icon.partial'
+    try:
+        clone(host,candidate,c.progress);os.chmod(candidate,0o755)
+        c.run(['codesign','--verify','--strict',candidate],root/'logs/icon-host-verify.log',env)
+        c.check()
+        os.replace(candidate,runtime/'dmhost')
+        manifest['hostFeatures']=['game-icon-v2']
+        files=manifest.setdefault('artifacts',{}).setdefault('files',{})
+        binary=runtime/'dmhost';files['dmhost']=[binary.stat().st_size,digest(binary)]
+        atomic(runtime/'manifest.json',manifest)
+    finally:
+        candidate.unlink(missing_ok=True)
+    return True
+
+
 def launch(c):
     language=c.r.get('gameLanguage','zh-Hans')
     if not isinstance(language,str) or language not in GAME_LANGUAGES:
@@ -480,6 +572,16 @@ def launch(c):
     require_launch_environment(c)
     with c.lock('execution'):
         g=c.game(); runtime=c.library/'games'/g['id']/'current'; validate_runtime(runtime)
+        cover=None
+        with contextlib.suppress(Failure,OSError,RuntimeError):
+            candidate=contained(c.library,runtime.parent/'cover.jpg')
+            if candidate.is_file(): cover=candidate
+        if cover and 'game-icon-v2' not in read(runtime/'manifest.json',{}).get('hostFeatures',[]):
+            try: ensure_game_icon_host(c,g,runtime,cover)
+            except Cancelled: raise
+            except Exception as error:
+                import diagnostics
+                c.report(diagnostics.make(c,'game_icon_refresh_failed','游戏图标更新失败，继续使用旧运行文件。','查看本任务阶段和日志；图标更新不会重编译游戏着色器。',detail=str(error),log=c.last_log,severity='warning'))
         c.begin('游戏运行中',1,1)
         save=c.library/'saves'/g['id']; temp=c.library/'temp'/g['id']; pso=c.library/'games'/g['id']/'pso_user/pipelines.tsv'
         for p in (save,temp,pso.parent): p.mkdir(parents=True,exist_ok=True)
@@ -495,6 +597,8 @@ def launch(c):
         # Always override inherited state; native controller policy is independent
         # of the optional keyboard/mouse mapping interface. Missing file = labels.
         env['DM_CONTROLLER_LAYOUTS']=str(c.private/'controller-layouts.json')
+        # Artwork is optional and must come from the current library.
+        if cover: env['DM_GAME_ICON']=str(cover)
         log=c.private/'logs'/f'game-{g["id"]}.log'
         try: c.run([runtime/'dmhost',runtime/'modules'],log,env,cwd=temp)
         except Failure as error:

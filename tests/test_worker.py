@@ -185,6 +185,68 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(seen[0]['DM_CONTROLLER_LAYOUTS'],str(self.ctx.private/'controller-layouts.json'))
         self.assertNotIn('DM_INPUT_CONFIG',seen[0])
 
+    def test_launch_uses_only_managed_game_artwork(self):
+        self.ctx.save_catalog({'games':[{'id':'g','packages':[],'cover':'/untrusted/catalog-cover.jpg'}]})
+        self.ctx.r['gameId']='g'
+        game_dir=self.ctx.library/'games/g'
+        (game_dir/'current').mkdir(parents=True)
+        atomic(game_dir/'current/manifest.json',{'hostFeatures':['game-icon-v2']})
+        cover=game_dir/'cover.jpg'
+        outside=self.ctx.private/'outside-cover.jpg'
+        outside.write_bytes(b'outside the library')
+        with patch('toolchain.require_launch_environment'),patch('build.validate_runtime'),patch.object(self.ctx,'run') as run,patch.dict(os.environ,{'DM_GAME_ICON':str(outside)}):
+            self.quiet(build.launch,self.ctx)
+            self.assertNotIn('DM_GAME_ICON',run.call_args.args[2])
+            cover.write_bytes(b'managed cover fixture')
+            self.quiet(build.launch,self.ctx)
+            self.assertEqual(run.call_args.args[2]['DM_GAME_ICON'],str(cover))
+            cover.unlink()
+            cover.symlink_to(outside)
+            self.quiet(build.launch,self.ctx)
+            self.assertNotIn('DM_GAME_ICON',run.call_args.args[2])
+
+    def test_launch_refreshes_legacy_host_for_managed_game_artwork(self):
+        self.ctx.save_catalog({'games':[{'id':'g','packages':[]}]});self.ctx.r['gameId']='g'
+        runtime=self.ctx.library/'games/g/current';runtime.mkdir(parents=True)
+        cover=runtime.parent/'cover.jpg';cover.write_bytes(b'cover')
+        atomic(runtime/'manifest.json',{'schema':1,'gameId':'g','chain':'fixture','version':'1.0.0'})
+        with patch('toolchain.require_launch_environment'),patch('build.validate_runtime'),patch.object(self.ctx,'run'),patch('build.ensure_game_icon_host',create=True) as update:
+            self.quiet(build.launch,self.ctx)
+        update.assert_called_once_with(self.ctx,self.ctx.game(),runtime,cover)
+
+    def test_icon_refresh_failure_keeps_legacy_game_launchable(self):
+        self.ctx.save_catalog({'games':[{'id':'g','packages':[]}]});self.ctx.r['gameId']='g'
+        runtime=self.ctx.library/'games/g/current';runtime.mkdir(parents=True)
+        cover=runtime.parent/'cover.jpg';cover.write_bytes(b'cover')
+        atomic(runtime/'manifest.json',{'schema':1,'gameId':'g','chain':'fixture','version':'1.0.0'})
+        with patch('toolchain.require_launch_environment'),patch('build.validate_runtime'),patch.object(self.ctx,'run') as run,patch('build.ensure_game_icon_host',side_effect=RuntimeError('unexpected refresh fault')):
+            self.quiet(build.launch,self.ctx)
+        run.assert_called_once()
+        self.assertEqual(self.ctx.job['diagnostics'][-1]['severity'],'warning')
+
+    def test_legacy_host_refresh_changes_only_the_host_and_manifest(self):
+        runtime=self.ctx.library/'games/g/releases/old';runtime.mkdir(parents=True)
+        cover=self.ctx.library/'games/g/cover.jpg';cover.write_bytes(b'cover')
+        host=runtime/'dmhost';host.write_bytes(b'old')
+        shader=runtime/'shaders/game.metallib';shader.parent.mkdir();shader.write_bytes(b'unchanged shader')
+        module=runtime/'modules/main.patched.bin';module.parent.mkdir();module.write_bytes(b'unchanged module')
+        atomic(runtime/'manifest.json',{'schema':1,'gameId':'g','chain':'chain','version':'1.0.0','hostFeatures':['game-icon-v1'],'artifacts':{'files':{'dmhost':[3,'old']}}})
+        source=self.root/'new-dmhost';source.write_bytes(b'new host')
+        class Profile:
+            id='g';
+            def get(self,key):return 'v1'
+            def builds(self):return {'v1':{'display':'1.0.0'}}
+        profile=Profile();root=self.root/'workspace';root.mkdir()
+        with patch('build._icon_host_inputs',return_value=(root,self.root,{},object(),profile)),patch('build.compile_host',return_value=source) as compile_host,patch.object(self.ctx,'run'):
+            self.assertTrue(self.quiet(build.ensure_game_icon_host,self.ctx,{'id':'g'},runtime,cover))
+        self.assertEqual(host.read_bytes(),b'new host')
+        self.assertEqual(shader.read_bytes(),b'unchanged shader')
+        self.assertEqual(module.read_bytes(),b'unchanged module')
+        manifest=read(runtime/'manifest.json')
+        self.assertIn('game-icon-v2',manifest['hostFeatures'])
+        self.assertEqual(manifest['artifacts']['files']['dmhost'],[8,digest(host)])
+        compile_host.assert_called_once()
+
     def test_launcher_and_worker_accept_the_same_switch_language_codes(self):
         source=(ROOT/'Sources/LumaNX/GameLanguage.swift').read_text()
         codes=set(re.findall(r'\b\w+\s*=\s*"([a-z]{2}(?:-[A-Za-z0-9]+)?)"',source))

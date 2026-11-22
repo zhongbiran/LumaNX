@@ -66,13 +66,20 @@ class DerivedPlanTests(unittest.TestCase):
         self.assertIn('缺少本体 v0',library.requirements({'packages':[{'type':'dlc','version':0}]},self.profile(),True))
     def test_no_profile_is_not_silently_treated_as_derived(self):
         self.assertTrue(library.requirements(self.game(),None,True))
+    def test_bundled_engine_supports_derived_profiles(self):
+        engine=Path(__file__).resolve().parents[1]/'Engine/nxnative'
+        self.assertTrue(derived.supported(engine))
     def test_capability_requires_complete_upstream_derived_api(self):
         with tempfile.TemporaryDirectory() as temp:
             root=Path(temp);script=root/'scripts/build_ipa_from_nsp.py';script.parent.mkdir()
-            script.write_text('\n'.join('def '+n+'('+('provisional=False' if n=='split_shaders' else '')+'): pass' for n in derived.REQUIRED))
+            definitions={n:'def '+n+'('+('provisional=False' if n=='split_shaders' else '')+'): pass' for n in derived.REQUIRED}
+            script.write_text('\n'.join(definitions.values()))
             for name in ('dm/games/profile_guess.py','dm/tools/nacp.py','dm/gfx/tools/own_compilers.py','dm/gfx/tools/cb_extent.py'):
                 p=root/name;p.parent.mkdir(parents=True,exist_ok=True);p.write_text('# synthetic')
             self.assertTrue(derived.supported(root))
+            script.write_text('\n'.join(v for n,v in definitions.items() if n!='derive_profile'))
+            self.assertFalse(derived.supported(root))
+            script.write_text('\n'.join(definitions.values()))
             (root/'dm/gfx/tools/own_compilers.py').unlink();self.assertFalse(derived.supported(root))
 
 
