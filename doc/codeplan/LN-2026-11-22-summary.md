@@ -60,3 +60,11 @@
 - 代码提交：`ec3c7c531cf9969e0cde48317ee0795646259760`。GitHub 插件可以查询，但创建 issue 均返回 403（integration 无写权限）；本机未安装 `gh` CLI，所以 issue 尚未进入远程仓库。四份完整 issue 草稿在 `doc/codeplan/LN-2026-11-22-issue-drafts.md`。
 - 未执行完整游戏构建，也未生成新版 app 发布包。Ocarina runtime 的 dmhost 已单独更新并实测 Dock 图标；源码改动仍需随之后的应用构建交付。
 - 工具记录：Skills 为 `code-team`、`superpowers:systematic-debugging`、`superpowers:test-driven-development`；GitHub 插件用于查重和尝试建 issue。Graduate 使用 Pi 路由 `agent/deepseek-v3.2(free)`，90 秒超时未返回总结；未使用 MiniMax CLI 或实现类子 agent。精确 token 量及本轮总耗时未统计。
+
+## Dock 游戏名称（2026-11-22）
+
+- 直接执行 `dmhost` 时，macOS 把进程显示名识别为 `dmhost`。改为每个游戏在私有目录生成独立 `.app`，`CFBundleDisplayName` 和 `CFBundleName` 使用游戏库名称，应用内的可执行文件链接到该游戏现有 `dmhost`。封面仍从该游戏受管的 `cover.jpg` 传入；Switch 1、Switch 2 共用此启动逻辑。
+- 在 macOS 最小程序上实测后，`NSRunningApplication.localizedName` 返回 `The Legend of Zelda: Skyward Sword HD`。Worker 测试覆盖该游戏及 Bananza：33/33 通过；引擎同步 16/16，派生配置 15/15；`git diff --check` 通过。没有重跑完整游戏或生成新版 app。
+- 本地代码提交 `30141756c54fb9d37dc1d3a88e6d336754efb54c`。GitHub 插件已将代码提交到用户 fork 分支 `fix/game-dock-name`，远端提交 `83097816ac02def3dac935dd849b97bf29d4d50c`。用户 fork 内 PR [#2](https://github.com/zhongbiran/LumaNX/pull/2) 已打开，GitHub 返回 `mergeable: true`。向上游 `Xc1Ym/LumaNX` 创建 PR 被 GitHub 集成以 403 拒绝，因此没有上游 PR。
+- Ocarina 的 GPU 崩溃仍未修；Skyward v1.0.0 完整准备和 Switch 2 安装版封面复验也未做。只做 macOS 最小程序名称测试，没有在真实 Switch 游戏里验证新 wrapper。之前已在实际 Ocarina runtime 验证封面 Dock 图标。
+- 本轮 Skills：`code-team`、`superpowers:systematic-debugging`、`superpowers:test-driven-development`；插件：GitHub。Graduate 角色用 Pi 的 `agent/deepseek-v3.2(free)` 路由尝试 60 秒，超时无总结。没有用 MiniMax 或实现类子 agent；token 数和总耗时未知。
