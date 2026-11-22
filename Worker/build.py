@@ -1,6 +1,6 @@
 """Build macOS runtime files directly using supported game profiles."""
 from __future__ import annotations
-import contextlib, importlib.util, json, os, re, shutil, subprocess, sys, time
+import contextlib, importlib.util, json, os, plistlib, re, shutil, subprocess, sys, time
 from pathlib import Path
 from inspect import signature
 from core import *
@@ -564,6 +564,38 @@ def ensure_game_icon_host(c,g,runtime,cover):
     return True
 
 
+def game_app_executable(c,g,runtime):
+    """Give AppKit a per-game bundle name while keeping the managed host binary."""
+    identifier=re.sub(r'[^A-Za-z0-9.-]','-',str(g.get('id') or 'game')).strip('-.').lower() or 'game'
+    name=str(g.get('name') or g.get('id') or 'Nintendo Switch game').strip()
+    if not name: name=str(g.get('id') or 'Nintendo Switch game')
+    bundle=c.private/'game-apps'/f'{identifier}.app'
+    contents=bundle/'Contents';macos=contents/'MacOS'
+    macos.mkdir(parents=True,exist_ok=True)
+    executable=macos/'LumaNXGame'
+    target=Path(runtime)/'dmhost'
+    if executable.is_symlink() and executable.resolve()==target.resolve(): pass
+    else:
+        executable.unlink(missing_ok=True)
+        temporary=macos/'LumaNXGame.partial'
+        temporary.unlink(missing_ok=True)
+        temporary.symlink_to(target)
+        os.replace(temporary,executable)
+    info={
+        'CFBundleExecutable':'LumaNXGame',
+        'CFBundleIdentifier':f'com.lumanx.game.{identifier}',
+        'CFBundleName':name,
+        'CFBundleDisplayName':name,
+        'CFBundlePackageType':'APPL',
+        'CFBundleVersion':'1',
+        'NSHighResolutionCapable':True,
+    }
+    payload=plistlib.dumps(info,fmt=plistlib.FMT_XML)
+    plist=contents/'Info.plist';temporary=contents/'Info.plist.partial'
+    temporary.write_bytes(payload);os.replace(temporary,plist)
+    return executable
+
+
 def launch(c):
     language=c.r.get('gameLanguage','zh-Hans')
     if not isinstance(language,str) or language not in GAME_LANGUAGES:
@@ -600,7 +632,7 @@ def launch(c):
         # Artwork is optional and must come from the current library.
         if cover: env['DM_GAME_ICON']=str(cover)
         log=c.private/'logs'/f'game-{g["id"]}.log'
-        try: c.run([runtime/'dmhost',runtime/'modules'],log,env,cwd=temp)
+        try: c.run([game_app_executable(c,g,runtime),runtime/'modules'],log,env,cwd=temp)
         except Failure as error:
             with log.open('rb') as f:
                 f.seek(max(0,log.stat().st_size-16384)); tail=f.read().decode(errors='replace')

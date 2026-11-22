@@ -1,4 +1,4 @@
-import contextlib,io,json,os,pathlib,signal,subprocess,sys,tempfile,time,unittest
+import contextlib,io,json,os,pathlib,plistlib,signal,subprocess,sys,tempfile,time,unittest
 from unittest.mock import patch
 ROOT=pathlib.Path(__file__).resolve().parents[1];sys.path.insert(0,str(ROOT/'Worker'))
 from core import *
@@ -197,6 +197,7 @@ class WorkerTests(unittest.TestCase):
         with patch('toolchain.require_launch_environment'),patch('build.validate_runtime'),patch.object(self.ctx,'run') as run,patch.dict(os.environ,{'DM_GAME_ICON':str(outside)}):
             self.quiet(build.launch,self.ctx)
             self.assertNotIn('DM_GAME_ICON',run.call_args.args[2])
+            self.assertEqual(run.call_args.args[0][0],build.game_app_executable(self.ctx,self.ctx.game(),game_dir/'current'))
             cover.write_bytes(b'managed cover fixture')
             self.quiet(build.launch,self.ctx)
             self.assertEqual(run.call_args.args[2]['DM_GAME_ICON'],str(cover))
@@ -204,6 +205,22 @@ class WorkerTests(unittest.TestCase):
             cover.symlink_to(outside)
             self.quiet(build.launch,self.ctx)
             self.assertNotIn('DM_GAME_ICON',run.call_args.args[2])
+
+    def test_launch_uses_game_named_app_bundle_for_switch1_and_switch2(self):
+        cases=(('01002DA013484000','The Legend of Zelda: Skyward Sword HD'),
+               ('010074A01BF12000','Donkey Kong Bananza'))
+        for title_id,name in cases:
+            with self.subTest(title_id=title_id):
+                game={'id':title_id,'name':name,'packages':[]}
+                runtime=self.ctx.library/'games'/title_id/'current'
+                runtime.mkdir(parents=True,exist_ok=True)
+                host=runtime/'dmhost';host.write_bytes(b'host')
+                executable=build.game_app_executable(self.ctx,game,runtime)
+                info=plistlib.loads((executable.parents[1]/'Info.plist').read_bytes())
+                self.assertEqual(info['CFBundleDisplayName'],name)
+                self.assertEqual(info['CFBundleName'],name)
+                self.assertEqual(executable.resolve(),host.resolve())
+                self.assertTrue(executable.is_symlink())
 
     def test_launch_refreshes_legacy_host_for_managed_game_artwork(self):
         self.ctx.save_catalog({'games':[{'id':'g','packages':[]}]});self.ctx.r['gameId']='g'
