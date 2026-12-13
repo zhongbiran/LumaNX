@@ -88,7 +88,7 @@ int main(void) {
         CHECK("a later CPU write is uploaded", first_red(resolve(&f.t)) == 80);
         mtl_tex_gpu_written(&f.t);
         CHECK("once the GPU writes its storage it keeps the content it has", first_red(resolve(&f.t)) == 80);
-        CHECK("and is no longer CPU-written", !tex_cpu_written(f.t.serial));
+        CHECK("and is no longer CPU-written", !tex_cpu_written(&f.t));
         dm_guest_write_prepare(f.mem, f.t.L.size); fill(&f.t, f.mem, 120);
         CHECK("and a CPU write is no longer uploaded", first_red(resolve(&f.t)) == 80);
         teardown(&f);
@@ -113,7 +113,7 @@ int main(void) {
         CHECK("over storage the GPU wrote, then the CPU rewrote, it is taken from storage", tex_cpu_content(&large));
         mtl_tex_gpu_written(&large);
         mtl_sub_begin(); cpu_unc_drop(); finish();
-        CHECK("and the GPU's next write there makes it a GPU texture", !tex_cpu_written(large.serial));
+        CHECK("and the GPU's next write there makes it a GPU texture", !tex_cpu_written(&large));
         CHECK("which then is not taken from storage again", !tex_cpu_content(&large));
         mtl_tex_release(&large);
         teardown(&f);
@@ -169,15 +169,15 @@ int main(void) {
         setup(&f, 7030, CACHED, NVN_FORMAT_RGBA8, 0);
         large = texture_at(&f, 7031, 0x40000, LARGE, NVN_FORMAT_RGBA8, 0);
         dm_guest_write_prepare(large.mem, large.L.size); fill(&large, large.mem, 40);
-        CHECK("a rewrite of storage the GPU never wrote is uploaded", mtl_tex_cpu_rewritten(&large) == MTL_REWRITE_UPLOADED && tex_cpu_written(large.serial));
+        CHECK("a rewrite of storage the GPU never wrote is uploaded", mtl_tex_cpu_rewritten(&large) == MTL_REWRITE_UPLOADED && tex_cpu_written(&large));
         mtl_tex_gpu_written(&large);
         mtl_sub_begin(); cpu_unc_drop(); finish();
-        CHECK("and the GPU's next write there makes it a GPU texture again", !tex_cpu_written(large.serial));
+        CHECK("and the GPU's next write there makes it a GPU texture again", !tex_cpu_written(&large));
         dm_guest_write_prepare(large.mem, large.L.size); fill(&large, large.mem, 80);
         mtl_tex_gpu_written(&large);
-        CHECK("a rewrite the GPU wrote over afterwards is the GPU's until the CPU rewrites it", mtl_tex_cpu_rewritten(&large) == MTL_REWRITE_GPU_NOW && !tex_cpu_written(large.serial));
+        CHECK("a rewrite the GPU wrote over afterwards is the GPU's until the CPU rewrites it", mtl_tex_cpu_rewritten(&large) == MTL_REWRITE_GPU_NOW && !tex_cpu_written(&large));
         dm_guest_write_prepare(large.mem, large.L.size); fill(&large, large.mem, 120);
-        CHECK("and the CPU's next rewrite is uploaded", mtl_tex_cpu_rewritten(&large) == MTL_REWRITE_UPLOADED && tex_cpu_written(large.serial));
+        CHECK("and the CPU's next rewrite is uploaded", mtl_tex_cpu_rewritten(&large) == MTL_REWRITE_UPLOADED && tex_cpu_written(&large));
         mtl_tex_release(&large);
         teardown(&f);
 
@@ -185,7 +185,7 @@ int main(void) {
         tex_t bc = texture_at(&f, 7033, 0x40000, LARGE, NVN_FORMAT_RGBA_DXT1, 0);
         dm_guest_write_prepare(bc.mem, bc.L.size); memset(bc.mem, 0x5a, bc.L.size);
         mtl_tex_gpu_written(&bc);
-        CHECK("a block-compressed rewrite is uploaded though a GPU copy into it followed", mtl_tex_cpu_rewritten(&bc) == MTL_REWRITE_UPLOADED && tex_cpu_written(bc.serial));
+        CHECK("a block-compressed rewrite is uploaded though a GPU copy into it followed", mtl_tex_cpu_rewritten(&bc) == MTL_REWRITE_UPLOADED && tex_cpu_written(&bc));
         mtl_tex_release(&bc);
         teardown(&f);
 
@@ -231,10 +231,10 @@ int main(void) {
         uint64_t stores = g_gsb_stores;
         gpu_clear(&large, 0.2f);
         CHECK("a clear of a GPU texture reaches its storage", stored_red(&large) == 51 && g_gsb_stores == stores + 1);
-        CHECK("which stays the GPU's: the GPU's write is not the CPU's", gws_owned(llo, lhi) && !tex_cpu_written(large.serial) && mtl_tex_cpu_rewritten(&large) == MTL_REWRITE_GPU_NOW);
+        CHECK("which stays the GPU's: the GPU's write is not the CPU's", gws_owned(llo, lhi) && !tex_cpu_written(&large) && mtl_tex_cpu_rewritten(&large) == MTL_REWRITE_GPU_NOW);
         tex_t moved = texture_at(&f, 7062, 0x60000, 128, NVN_FORMAT_RGBA8, 0);
         dm_guest_write_prepare(moved.mem, moved.L.size); memcpy(moved.mem, large.mem, large.L.size);
-        CHECK("its storage moved with memcpy: a texture made there holds the clear", first_red(resolve(&moved)) == 51 && tex_cpu_written(moved.serial));
+        CHECK("its storage moved with memcpy: a texture made there holds the clear", first_red(resolve(&moved)) == 51 && tex_cpu_written(&moved));
         // written in consecutive frames: every write is in the storage once its submission completes, and a copy right after the second finds the second (no quiet period)
         atomic_store(&g_cur_frame, 101); gpu_clear(&large, 0.4f);
         CHECK("a write the frame after another is in the storage at once", stored_red(&large) == 102);
@@ -302,6 +302,235 @@ int main(void) {
             finish();
             CHECK("patterned GPU writeback uses the texture's GOB order", g_gsb_stores == before_store + 1
                   && !nvn_deswizzle(&f.t.d, 0, 0, f.mem, decoded, SIZE * 4) && !memcmp(linear, decoded, sizeof linear));
+            teardown(&f);
+        }
+
+        // Block-compressed render target (bcrt_attach): blocks cleared/rendered through an uncompressed same-block-size view into a CPU-visible BC4 array slice
+        // must be mirrored back to guest storage at the target's real slice after bcrt_flush, without overwriting other layers.
+        {
+            setup(&f, 7090, CACHED, NVN_FORMAT_RGTC1_UNORM, 0);
+            tex_t bc = texture_at(&f, 7091, 0x40000, SIZE, NVN_FORMAT_RGTC1_UNORM, 0);
+            bc.d.target = NVN_TEXTURE_TARGET_2D_ARRAY; bc.d.depth = 2; nvn_tex_layout(&bc.d, &bc.L);
+            mtl_tex_init(&bc);
+            view_t bv = {.format = NVN_FORMAT_RGBA16UI, .set_format = 1, .min_layer = 1, .nlayers = 1, .set_layers = 1};
+            uint64_t before_store = g_gsb_stores;
+            mtl_sub_begin();
+            state_reset(); memset(&R, 0, sizeof R);
+            R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &bc; R.rt.cview[0] = bv; R.rt.has_cview[0] = 1;
+            R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake((double)0x1234, (double)0x5678, (double)0x9abc, (double)0xdef0);
+            CHECK("bcrt render pass opens", rp_begin() != nil);
+            rp_end();
+            finish();
+            const uint8_t want_blk[8] = {0x34, 0x12, 0x78, 0x56, 0xbc, 0x9a, 0xf0, 0xde};
+            uint8_t l0[4 * 4 * 8], l1[4 * 4 * 8];
+            int ok_l0 = !nvn_deswizzle(&bc.d, 0, 0, bc.mem, l0, 4 * 8);
+            int ok_l1 = !nvn_deswizzle(&bc.d, 0, 1, bc.mem, l1, 4 * 8);
+            int zero_l0 = 1, match_l1 = 1;
+            for (size_t i = 0; i < sizeof l0; i++) zero_l0 &= l0[i] == 0;
+            for (size_t b = 0; b < 16; b++) match_l1 &= !memcmp(l1 + b * 8, want_blk, 8);
+            CHECK("bcrt writeback mirrors rendered BC4 blocks to the target's real slice and leaves layer 0 untouched",
+                  g_gsb_stores == before_store + 1 && ok_l0 && ok_l1 && zero_l0 && match_l1);
+            mtl_tex_release(&bc);
+
+            // A COMPRESSIBLE BC4 texture in a CPU-visible pool rendered via bcrt_attach is marked GPU-owned so nvn_ft_poll does not overwrite it from guest memory.
+            tex_t bcc = texture_at(&f, 7092, 0x80000, SIZE, NVN_FORMAT_RGTC1_UNORM, NVN_TEXTURE_FLAGS_COMPRESSIBLE);
+            mtl_tex_init(&bcc);
+            view_t bcv = {.format = NVN_FORMAT_RGBA16UI, .set_format = 1};
+            before_store = g_gsb_stores;
+            mtl_sub_begin();
+            state_reset(); memset(&R, 0, sizeof R);
+            R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &bcc; R.rt.cview[0] = bcv; R.rt.has_cview[0] = 1;
+            R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake((double)0x1111, (double)0x2222, (double)0x3333, (double)0x4444);
+            CHECK("compressible bcrt render pass opens", rp_begin() != nil);
+            rp_end();
+            finish();
+            CHECK("compressible bcrt target is GPU-owned and resists CPU-rewrite upload",
+                  g_gsb_stores == before_store && mtl_tex_gpu_owned(bcc.serial) && mtl_tex_cpu_rewritten(&bcc) == MTL_REWRITE_GPU);
+            mtl_tex_release(&bcc);
+            teardown(&f);
+        }
+
+        // Misaligned 64x64 RGBA8 (16 KB, zero whole 16 KB host pages) previously written by the GPU, then explicitly written by the CPU (WriteTexels / packaged data)
+        // on a sibling texture over the same offset (FINAL FANTASY TACTICS - The Ivalice Chronicles, GitHub issue #3876): explicit CPU storage writes clear g_gws so
+        // reused storage uploads fresh CPU pixels instead of falling through to a stale GPU alias.
+        {
+            setup(&f, 7100, CACHED, NVN_FORMAT_RGBA8, 0);
+            tex_t dst = texture_at(&f, 7101, 0x40200, 64, NVN_FORMAT_RGBA8, 0);
+            uintptr_t slo = (uintptr_t)dst.mem, shi = slo + dst.L.size, wa, we;
+            whole_pages(slo, shi, &wa, &we);
+            CHECK("fixture: misaligned 64x64 RGBA8 spans zero whole host pages", dst.L.size == 0x4000 && we <= wa);
+            mtl_tex_init(&dst);
+            gpu_clear(&dst, 0.2f);
+            CHECK("misaligned 64x64 GPU target is GPU-owned", first_red(resolve(&dst)) == 51 && gws_owned(slo, shi));
+            mtl_tex_release(&dst);
+
+            tex_t stage = texture_at(&f, 7102, 0x40200, 64, NVN_FORMAT_RGBA8, 0);
+            tex_t writer = texture_at(&f, 7103, 0x40200, 64, NVN_FORMAT_RGBA8, 0);
+            mtl_tex_init(&stage); mtl_tex_init(&writer);
+            dm_guest_write_prepare(writer.mem, writer.L.size);
+            fill(&writer, writer.mem, 200);
+            mtl_tex_storage_cpu_written(&writer);
+            mtl_tex_cpu_written(&writer);
+            mtl_tex_release(&writer);
+            CHECK("explicit CPU write on a sibling texture clears zero-whole-page GPU ownership", !gws_owned(slo, shi));
+            CHECK("tex_cpu_content takes the sibling staging texture from storage", tex_cpu_content(&stage));
+            CHECK("and mtl_tex_cpu_rewritten uploads it instead of leaving it to the GPU", mtl_tex_cpu_rewritten(&stage) == MTL_REWRITE_UPLOADED);
+            CHECK("resolving the sibling staging texture sees the new CPU pixels", first_red(resolve(&stage)) == 200);
+            mtl_tex_release(&stage);
+
+            // Cutting the middle out of a larger GPU-written span clears only the written sub-range and keeps both outer remnants GPU-owned.
+            large = texture_at(&f, 7104, 0x80000, LARGE, NVN_FORMAT_RGBA8, 0);
+            tex_t mid = texture_at(&f, 7105, 0x80000 + 0x10200, 64, NVN_FORMAT_RGBA8, 0);
+            uintptr_t llo = (uintptr_t)large.mem, lhi = llo + large.L.size, mlo = (uintptr_t)mid.mem, mhi = mlo + mid.L.size;
+            mtl_tex_gpu_written(&large);
+            mtl_tex_storage_cpu_written(&mid);
+            CHECK("middle cut clears the written sub-range while keeping both outer GPU remnants",
+                  !gws_owned(mlo, mhi) && gws_owned(llo, mlo) && gws_owned(mhi, lhi));
+            mtl_tex_release(&mid); mtl_tex_release(&large);
+            teardown(&f);
+        }
+
+        // Deferred rt_mirror batching, deduplication, and buffer-copy hazard ordering:
+        // consecutive render passes into CPU-visible targets share one batched compute encoder on drain,
+        // repeated writes to the same (serial, level, slice) deduplicate to one gsb_store,
+        // unrelated buffer copies do not drain early, and an overlapping buffer copy drains first in order.
+        {
+            setup(&f, 7095, CACHED, NVN_FORMAT_RGBA8, 0);
+            tex_t cube = texture_at(&f, 7096, 0x40000, 64, NVN_FORMAT_RGBA8, 0);
+            cube.d.target = NVN_TEXTURE_TARGET_CUBEMAP; cube.d.depth = 6; cube.d.levels = 5;
+            nvn_tex_layout(&cube.d, &cube.L);
+            mtl_tex_init(&cube);
+            uint64_t stores0 = g_gsb_stores;
+            mtl_sub_begin();
+            state_reset(); memset(&R, 0, sizeof R);
+            uint64_t enc0 = g_cm_enc;
+            for (int round = 0; round < 2; round++) {
+                for (unsigned m = 0; m < 5; m++) {
+                    view_t v = {.set_levels = 1, .base_level = m, .nlevels = 1, .set_layers = 1, .min_layer = 0, .nlayers = 1};
+                    R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &cube; R.rt.cview[0] = v; R.rt.has_cview[0] = 1;
+                    R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(round == 0 ? 0.2 : (m + 1) / 8.0, 0.5, 0.25, 1.0);
+                    CHECK("batched rt_mirror render pass opens", rp_begin() != nil);
+                    rp_end();
+                }
+            }
+            CHECK("10 consecutive passes open 0 intermediate compute encoders and deduplicate to 5 deferred mirrors",
+                  g_cm_enc == enc0 + 10 && g_nrtmd == 5 && g_gsb_stores == stores0);
+            finish();
+            CHECK("commit drains all 5 deferred mirrors in 1 compute encoder with 5 deduplicated gsb_stores",
+                  g_nrtmd == 0 && g_gsb_stores == stores0 + 5 && g_cm_enc == enc0 + 11);
+            int mips_ok = 1;
+            for (unsigned m = 0; m < 5; m++) {
+                uint32_t side = 64u >> m;
+                uint8_t *lin = malloc(side * side * 4);
+                mips_ok &= !nvn_deswizzle(&cube.d, m, 0, cube.mem, lin, side * 4);
+                uint8_t wr = (uint8_t)lrintf(((m + 1) / 8.0f) * 255.f);
+                mips_ok &= abs(lin[0] - wr) <= 1 && abs(lin[1] - 128) <= 1 && abs(lin[2] - 64) <= 1 && lin[3] == 255;
+                free(lin);
+            }
+            CHECK("every mip level in guest storage holds the second pass's exact colour", mips_ok);
+
+            // Hazard ordering: an unrelated copy keeps g_rtmd deferred, while a copy reading the texture's storage drains first.
+            tex_t tA = texture_at(&f, 7097, 0x80000, SIZE, NVN_FORMAT_RGBA8, 0);
+            mtl_tex_init(&tA);
+            uint64_t src_unrel = (uint64_t)(uintptr_t)((uint8_t *)f.mem + 0xa0000);
+            uint64_t dst_unrel = (uint64_t)(uintptr_t)((uint8_t *)f.mem + 0xb0000);
+            uint64_t dst_snap  = (uint64_t)(uintptr_t)((uint8_t *)f.mem + 0xc0000);
+            mtl_sub_begin();
+            state_reset(); memset(&R, 0, sizeof R);
+            R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &tA; R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0.2, 0.4, 0.6, 1.0);
+            CHECK("hazard pass 1 opens", rp_begin() != nil); rp_end();
+            CHECK("pass 1 mirrors lazily into g_rtmd", g_nrtmd == 1);
+            sub_copy(src_unrel, dst_unrel, 256, 0);
+            CHECK("unrelated buffer copy leaves g_rtmd deferred", g_nrtmd == 1);
+            sub_copy((uint64_t)(uintptr_t)tA.mem, dst_snap, tA.L.size, 0);
+            CHECK("buffer copy reading texture storage drains g_rtmd first", g_nrtmd == 0);
+            R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &tA; R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0.8, 0.6, 0.4, 1.0);
+            CHECK("hazard pass 2 opens", rp_begin() != nil); rp_end();
+            finish();
+            uint8_t snap_lin[SIZE * SIZE * 4], final_lin[SIZE * SIZE * 4];
+            int ok_snap = !nvn_deswizzle(&tA.d, 0, 0, (const uint8_t *)f.mem + 0xc0000, snap_lin, SIZE * 4);
+            int ok_final = !nvn_deswizzle(&tA.d, 0, 0, tA.mem, final_lin, SIZE * 4);
+            CHECK("overlapping copy captured pass 1 pixels while storage holds pass 2 pixels",
+                  ok_snap && ok_final && abs(snap_lin[0] - 51) <= 1 && abs(snap_lin[1] - 102) <= 1
+                  && abs(final_lin[0] - 204) <= 1 && abs(final_lin[1] - 153) <= 1);
+            mtl_tex_release(&cube); mtl_tex_release(&tA);
+            teardown(&f);
+        }
+
+        // Contiguous-slice coalescing and single-barrier batched drain (rt_mirror_defer / rt_mirror_drain):
+        // six faces of two 2-mip cubemaps attached out of order coalesce to 4 deferred runs (1 per cubemap mip)
+        // and drain in 1 compute encoder with 1 intra-encoder barrier instead of 47.
+        {
+            setup(&f, 7100, CACHED, NVN_FORMAT_RGBA8, 0);
+            tex_t cubeA = texture_at(&f, 7101, 0x40000, 32, NVN_FORMAT_RGBA8, 0);
+            cubeA.d.target = NVN_TEXTURE_TARGET_CUBEMAP; cubeA.d.depth = 6; cubeA.d.levels = 2;
+            nvn_tex_layout(&cubeA.d, &cubeA.L); mtl_tex_init(&cubeA);
+            tex_t cubeB = texture_at(&f, 7102, 0x60000, 32, NVN_FORMAT_RGBA8, 0);
+            cubeB.d.target = NVN_TEXTURE_TARGET_CUBEMAP; cubeB.d.depth = 6; cubeB.d.levels = 2;
+            nvn_tex_layout(&cubeB.d, &cubeB.L); mtl_tex_init(&cubeB);
+            CHECK("coalesced cubemaps fit in the pool", cubeA.off + cubeA.L.size <= cubeB.off && cubeB.off + cubeB.L.size <= POOL);
+
+            static const unsigned face_order[6] = {5, 2, 0, 4, 1, 3};
+            uint64_t stores0 = g_gsb_stores, bar0 = g_blit_barriers, enc0 = g_cm_enc;
+            mtl_sub_begin();
+            tex_t *cubes[2] = {&cubeA, &cubeB};
+            for (int ci = 0; ci < 2; ci++) {
+                for (unsigned lv = 0; lv < 2; lv++) {
+                    state_reset(); memset(&R, 0, sizeof R);
+                    R.has_rt = 1; R.rt.n = 6;
+                    for (int a = 0; a < 6; a++) {
+                        unsigned face = face_order[a];
+                        R.rt.color[a] = cubes[ci];
+                        R.rt.has_cview[a] = 1;
+                        R.rt.cview[a] = (view_t){.base_level = lv, .nlevels = 1, .set_levels = 1, .min_layer = face, .nlayers = 1, .set_layers = 1};
+                        R.clear_c[a] = 1;
+                        R.cc[a] = MTLClearColorMake((double)(ci * 64 + lv * 16 + face * 2 + 10) / 255.0,
+                                                    (double)(face * 30 + 20) / 255.0,
+                                                    (double)(lv * 80 + ci * 40 + 30) / 255.0, 1.0);
+                    }
+                    CHECK("cubemap 6-face pass opens", rp_begin() != nil);
+                    rp_end();
+                }
+            }
+            CHECK("4 six-face passes coalesce to 4 deferred runs (n=6 each)", g_nrtmd == 4 && g_rtmd[0].n == 6 && g_rtmd[3].n == 6);
+            CHECK("no copy encoder opened before commit", g_blit == nil && g_cm_enc == enc0 + 4);
+            finish();
+            CHECK("commit drains 4 coalesced runs with 1 compute encoder and 1 barrier",
+                  g_nrtmd == 0 && g_gsb_stores == stores0 + 4 && g_cm_enc == enc0 + 5 && g_blit_barriers == bar0 + 1);
+            int all_ok = 1;
+            for (int ci = 0; ci < 2; ci++) {
+                for (unsigned lv = 0; lv < 2; lv++) {
+                    uint32_t side = 32u >> lv;
+                    uint8_t *lin = malloc((size_t)side * side * 4);
+                    for (unsigned face = 0; face < 6; face++) {
+                        all_ok &= !nvn_deswizzle(&cubes[ci]->d, lv, face, cubes[ci]->mem, lin, side * 4);
+                        uint8_t wr = (uint8_t)(ci * 64 + lv * 16 + face * 2 + 10);
+                        uint8_t wg = (uint8_t)(face * 30 + 20);
+                        uint8_t wb = (uint8_t)(lv * 80 + ci * 40 + 30);
+                        for (uint32_t px = 0; px < side * side; px++) {
+                            if (abs(lin[px * 4 + 0] - wr) > 1 || abs(lin[px * 4 + 1] - wg) > 1
+                                || abs(lin[px * 4 + 2] - wb) > 1 || lin[px * 4 + 3] != 255) { all_ok = 0; break; }
+                        }
+                    }
+                    free(lin);
+                }
+            }
+            CHECK("all 24 coalesced cubemap faces match byte-for-byte in guest storage", all_ok);
+
+            // Inline update overlapping deferred rt_mirror drains first so the newer inline write wins.
+            mtl_sub_begin();
+            state_reset(); memset(&R, 0, sizeof R);
+            R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &cubeA;
+            R.rt.has_cview[0] = 1; R.rt.cview[0] = (view_t){.base_level = 0, .nlevels = 1, .set_levels = 1, .min_layer = 0, .nlayers = 1, .set_layers = 1};
+            R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0.1, 0.2, 0.3, 1.0);
+            CHECK("inline-update hazard pass opens", rp_begin() != nil); rp_end();
+            uint8_t pat[16]; memset(pat, 0xA5, sizeof pat);
+            mtl_sub_update(pat, (uint64_t)(uintptr_t)cubeA.mem, sizeof pat);
+            CHECK("overlapping inline update drained g_rtmd first", g_nrtmd == 0);
+            finish();
+            CHECK("inline update bytes survive after commit", memcmp(cubeA.mem, pat, sizeof pat) == 0);
+
+            mtl_tex_release(&cubeA); mtl_tex_release(&cubeB);
             teardown(&f);
         }
     }

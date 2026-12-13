@@ -2,6 +2,7 @@ from __future__ import annotations
 import json, os, re, shutil, subprocess, tempfile, time, uuid, zipfile
 from pathlib import Path
 from core import *
+import managed_sources
 
 def setup(c):
     c.begin('创建游戏库',1,1)
@@ -34,7 +35,7 @@ def keys(c):
     try:
         packages=[p for g in c.catalog()['games'] for p in g['packages'] if p.get('sourceKind') not in ('dump','nup')]
         if packages:
-            inspect(c,c.library/packages[0]['path'],candidate); verified=True
+            inspect(c,managed_sources.resolve(c,packages[0]),candidate); verified=True
         os.replace(candidate,c.keys); os.chmod(c.keys,0o600)
     finally:
         candidate.unlink(missing_ok=True)
@@ -84,8 +85,63 @@ def scan_sources(c):
 
 
 def scan_import(c):
-    files,dumps=scan_sources(c)
-    return {'requiresKeys':any(p.suffix.lower()!='.nup' for p in files),'containers':len(files),'dumps':len(dumps)}
+    """Inspect source metadata without copying or registering game content."""
+    import dump, nup
+    files, dumps = scan_sources(c)
+    entries = []
+    for path in [*files, *dumps]:
+        c.check()
+        folder = path in dumps
+        fmt = 'Dump' if folder else path.suffix[1:].upper()
+        entry = dict(path=str(path), name=path.name, format=fmt,
+                     requiresKeys=fmt not in ('NUP', 'Dump'), packages=[])
+        entries.append(entry)
+        try:
+            if not folder:
+                entry['size'] = path.stat().st_size
+            if fmt == 'NUP':
+                with nup.opened(c, path) as (parser, container):
+                    _, profile, packages = nup.metadata(c, parser, container)
+                    entry['allowsPackageSelection'] = not container.siblings and len(packages) > 1
+                    if entry['allowsPackageSelection']:
+                        from nup_subset import size_groups, subset_size
+                        _, base, updates, dlc = parser.scan(container)
+                        by_type = {'update': updates, 'dlc': dlc}
+                        choices = {}
+                        for package in packages:
+                            kind = package['type']
+                            identifier = int(package['titleId'], 16) if kind == 'dlc' else package['version']
+                            choices[nup.package_key(package)] = base if kind == 'base' else by_type[kind][identifier]
+                        groups = size_groups(c, parser, container, choices)
+                        header, toc_header = parser.SUPER.size, parser.TOC.size
+                        entry['subsetSizing'] = dict(groups=groups, headerBytes=header, tocHeaderBytes=toc_header)
+                        for package in packages:
+                            package['standaloneBytes'] = subset_size(groups, {nup.package_key(package)}, header, toc_header)
+                    candidates = (k for k in container.packages if k.kind in (parser.BASE, parser.UPDATE) and k.exefs != parser.NO_DIR)
+                    selected = max(candidates, key=lambda k: k.version)
+                    name, display, _ = nup.control_data(c, parser, container, selected)
+                    if display:
+                        newest = max((p for p in packages if p['type'] != 'dlc'), key=lambda p: p['version'])
+                        newest['display'] = display
+                entry['title'] = name or profile['name']
+                entry['requirements'] = requirements(dict(sourceKind='nup', packages=packages), profile)
+            elif folder:
+                _, profile, packages = dump.scan(c, path)
+                entry['title'] = profile['name']
+                entry['requirements'] = requirements(dict(sourceKind='dump', packages=packages), profile)
+            elif fmt in ('NSZ', 'XCZ') or not c.keys.is_file():
+                entry['metadataDeferred'] = True
+                continue
+            else:
+                packages = container_packages(inspect(c, path))
+            entry['packages'] = [
+                {key: package.get(key) for key in ('type', 'version', 'display', 'titleId', 'name', 'standaloneBytes')}
+                for package in packages
+            ]
+        except (Failure, OSError) as error:
+            entry['error'] = str(error)
+    return {'requiresKeys': any(e['requiresKeys'] for e in entries), 'containers': len(files),
+            'dumps': len(dumps), 'entries': entries}
 
 
 def import_games(c):
@@ -143,8 +199,20 @@ def import_containers(c, files, *, unhide=True, expected_hashes=None):
                 duplicate=bool(previous) and old_ids==new_ids
                 # A merged container is copied once; every logical package points at it.
                 first=packages[0]
-                dest=contained(c.library,c.library/previous[0]['path']) if previous else c.library/'sources'/first['baseId']/f'{first["titleId"]}_v{first["version"]}_{sha[:12]}{src.suffix.lower()}'
-                if not dest.is_file() or dest.resolve()!=src.resolve():
+                dest=managed_sources.local_path(c,previous[0]) if previous else c.library/'sources'/first['baseId']/f'{first["titleId"]}_v{first["version"]}_{sha[:12]}{src.suffix.lower()}'
+                nas_location=None
+                for old in previous:
+                    if not old.get('nasSource'): continue
+                    try:
+                        registered=managed_sources.resolve(c,old)
+                        if registered != src.resolve():
+                            managed_sources.verify(c,old,registered,c.progress)
+                        nas_location=old['nasSource']
+                        dest=managed_sources.local_path(c,old)
+                        break
+                    except (Failure,OSError):
+                        continue
+                if nas_location is None and (not dest.is_file() or dest.resolve()!=src.resolve()):
                     free=shutil.disk_usage(c.library).free
                     reserve=512*2**20 if src.stat().st_dev==c.library.stat().st_dev else src.stat().st_size+512*2**20
                     if free<reserve: raise Failure('游戏库可用空间不足，复制尚未开始。')
@@ -164,7 +232,9 @@ def import_containers(c, files, *, unhide=True, expected_hashes=None):
                         g={'id':tid,'name':package.get('name') or ps.get(tid,{}).get('name',tid),'display':'','packages':[],'hidden':False}; cat['games'].append(g)
                     if unhide: g['hidden']=False
                     g.pop('sourceKind',None)
-                    g['packages'].append(package|{'path':str(dest.relative_to(c.library)),'size':dest.stat().st_size,'sha256':sha,'metadataSchema':metadata_schema})
+                    record=package|{'path':str(dest.relative_to(c.library)),'size':src.stat().st_size,'sha256':sha,'metadataSchema':metadata_schema}
+                    if nas_location: record['nasSource']=nas_location
+                    g['packages'].append(record)
                     if package.get('name'): g['name']=package['name']
                     selected=max((p for p in g['packages'] if p['type'] in ('base','update')),key=lambda p:p['version'],default={})
                     g['display']=selected.get('display','')
@@ -181,15 +251,16 @@ def import_containers(c, files, *, unhide=True, expected_hashes=None):
 def refresh_container_metadata(c):
     # Upgrade already imported merged files once the new private reader is ready.
     cat=c.catalog()
-    pending={p['path']:p['sha256'] for g in cat['games'] for p in g['packages'] if p.get('metadataSchema',0)<2 and not g.get('hidden')}
+    pending={p['path']:p for g in cat['games'] for p in g['packages'] if p.get('metadataSchema',0)<2 and not g.get('hidden')}
     if not pending or not c.keys.is_file(): return
     try: c.nx()
     except Failure: return
     for path in sorted(pending):
         try:
-            source=contained(c.library,c.library/path)
-            if source.is_file(): import_containers(c,[source],unhide=False,expected_hashes={str(source):pending[path]})
-        except Failure:
+            package=pending[path]
+            source=managed_sources.resolve(c,package)
+            if source.is_file(): import_containers(c,[source],unhide=False,expected_hashes={str(source):package['sha256']})
+        except (Failure,OSError):
             # Keep the last successful catalogue when a disk/key is unavailable.
             continue
 
@@ -207,14 +278,25 @@ def key_status(c):
 
 def catalog(c):
     from engine import inspect_source
+    from offline_engine import bundled_revision, runtime_status
     try: selected_engine = inspect_source(c)
     except Failure: selected_engine = None
-    if selected_engine: refresh_container_metadata(c)
+    revision = bundled_revision(c, selected_engine) if selected_engine else {}
+    notes = ''
+    if revision:
+        try: notes = (c.resource/'docs/RELEASE_NOTES.md').read_text()
+        except (OSError, UnicodeError): pass
+    if selected_engine:
+        refresh_container_metadata(c)
+        __import__('storage').refresh_archive_sizes(c)
     c.begin('读取游戏库',1,1); cat=c.catalog(); ps=profiles(c.engine) if selected_engine else {}
     from incremental import pipeline_version
     pipeline=pipeline_version()
     for g in cat['games']:
-        g['missing']=requirements(g,ps.get(g['id']),bool(selected_engine and selected_engine.get('derivedProfiles'))); g['compatibility']=ps.get(g['id'],{}).get('compatibility','unsupported')
+        __import__('storage').package_contents(c,g)
+        g['storage']=__import__('storage').describe(c,g)
+        g['buildMissing']=requirements(g,ps.get(g['id']),bool(selected_engine and selected_engine.get('derivedProfiles')))
+        g['missing']=list(g['buildMissing']); g['compatibility']=ps.get(g['id'],{}).get('compatibility','unsupported')
         p=ps.get(g['id'])
         from derived import plan
         strategy=plan(g,p,bool(selected_engine and selected_engine.get('derivedProfiles'))) if p else {}
@@ -222,12 +304,33 @@ def catalog(c):
         g['preparationVersion']=strategy.get('version','')
         selected=next((x for x in g['packages'] if p and f"v{x['version']}"==strategy.get('version',p.get('package')) and x['type'] in ('base','update')),None)
         if selected: g['display']=selected['display'] or p['builds'].get(strategy.get('version',p['package']),{}).get('display',strategy.get('version',''))
+        g['sourcesOnNAS']=any(p.get('nasSource') for p in g['packages'])
+        g['localManagedSourceSize']=sum({p['path']:p.get('size',0) for p in g['packages'] if not p.get('nasSource')}.values())
         manifest=read(c.library/'games'/g['id']/'current/manifest.json',{})
         cover=c.library/'games'/g['id']/'cover.jpg'; g['cover']=str(cover) if cover.exists() else ''
-        g['ready']=bool(manifest)
-        g['runtimeVersion']=manifest.get('version','')
-        g['inputConfig']=manifest.get('inputConfig',True) if manifest else bool(selected_engine and selected_engine['inputConfig'])
-        g['needsPreparation']=bool(manifest) and (selected_engine is not None and manifest.get('engine') != selected_engine['fingerprint'] or manifest.get('sourceHashes') != sorted(x['sha256'] for x in g['packages']))
+        nas_runtime=g.get('nasRuntime',{}) if not manifest else {}
+        g['playingFromNAS']=bool(nas_runtime)
+        if nas_path := nas_runtime.get('path'):
+            share = str(Path(nas_path).parent.parent)
+            g['canMoveManagedSources'] = any((p.get('nasSource') or {}).get('root') != share for p in g['packages'])
+        g['ready']=bool(manifest or nas_runtime)
+        g['assetCompression']=bool((manifest or nas_runtime).get('assetCompression'))
+        g['assetCompressionCapable']=manifest.get('assetCompressionReader')==1
+        g['assetCompressionRequested']=bool(g.get('assetCompressionRequested',False))
+        archive=g.get('runtimeArchive',{})
+        g['archived']=bool(archive.get('path')) and not g['ready']
+        g['archivePath']=archive.get('path')
+        g['archiveSize']=archive.get('size')
+        g['restoreSize']=archive.get('runtimeSize')
+        if g['ready'] or g['archived']: g['missing']=[]
+        g['runtimeVersion']=manifest.get('version','') or nas_runtime.get('version','') or archive.get('version','')
+        runtime_metadata = manifest or nas_runtime or archive
+        g['runtimeInternalVersion'] = runtime_metadata.get('internalVersion')
+        g['runtimeRetailVersion'] = runtime_metadata.get('retailVersion')
+        if runtime_metadata:
+            g['offlineEngineStatus'] = runtime_status(runtime_metadata, selected_engine, revision, notes)
+        g['inputConfig']=(manifest or nas_runtime).get('inputConfig',True) if manifest or nas_runtime else bool(selected_engine and selected_engine['inputConfig'])
+        g['needsPreparation']=bool(manifest) and (selected_engine is not None and manifest.get('engine') != selected_engine['fingerprint'] or bool(g['packages']) and manifest.get('sourceHashes') != sorted(x['sha256'] for x in g['packages']))
         if manifest and manifest.get('pipeline')!=pipeline: g['needsPreparation']=True
     cat['profiles']=[{'id':x['id'],'name':x['name'],'compatibility':x['compatibility'],'version':x['builds'].get(x['package'],{}).get('display','')} for x in ps.values()]
     cat['jobs']=[read(p) for p in (c.private/'jobs').glob('*.json') if p!=c.jobpath]
@@ -252,7 +355,7 @@ def clean(c):
             sources=contained(c.library,c.library/'sources')
             def source_path(package):
                 return contained(sources,c.library/package['path'])
-            candidates={source_path(p) for p in game['packages']}
+            candidates={source_path(p) for p in game['packages'] if not p.get('nasSource')}
             if game.get('sourceKind')=='dump':
                 # Re-importing a changed tree can leave an unreferenced revision.
                 # Explicit source cleanup also removes those managed revisions.
@@ -264,14 +367,15 @@ def clean(c):
                 candidates.update(contained(sources,p) for p in parent.glob('*.nup')
                     if re.fullmatch(re.escape(g['id'])+r'_[0-9a-f]{64}\.nup',p.name))
             # Hidden games still own their files. A container may live under another title.
-            shared={source_path(p) for other in cat['games'] if other['id']!=g['id'] for p in other['packages']}
+            shared={source_path(p) for other in cat['games'] for p in other['packages']
+                    if other['id']!=g['id'] or p.get('nasSource')}
             paths=sorted(candidates-shared)
             if any(p.is_dir() and not (p.suffix=='.dump' and all(x.get('sourceKind')=='dump' for x in game['packages'] if source_path(x)==p)) for p in paths):
                 raise Failure('托管源文件路径无效，未执行清理。')
             c.check()
             # Detach references first: cancellation can leave orphans, never dangling
             # references belonging to another game or a partially deleted catalogue.
-            game['packages']=[]
+            game['packages']=[p for p in game['packages'] if p.get('nasSource')]
             c.save_catalog(cat)
             for index,path in enumerate(paths,1):
                 c.check()

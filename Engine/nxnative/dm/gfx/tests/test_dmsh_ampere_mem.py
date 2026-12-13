@@ -75,9 +75,22 @@ class GuardedWrites(Translated):
         self.assertIn('cb0_40000000', msl)   # the pool arrays (dmsh_build.py pool_arrays makes them pointers)
         self.assertIn('gather(', msl)
 
-    def test_size_query_through_a_uniform_register_translates(self):   # TXQ R10, UR6, R10 (0xf6f; PRAGMATA, as encoded there): the size of a texture the pools hold
-        msl = self.translate(inst(0x000f4200080001ff, 0x000006000a0a7f6f) + inst(SUATOM[0], 0x00000c0a030c7593) + inst(*EXIT))   # the size added by an image atomic, so it stays
-        self.assertIn('get_width(', msl)
+    def test_size_query_through_a_uniform_register_uses_descriptor_metadata(self):
+        # TXQ R10, UR6, R10 (0xf6f; PRAGMATA). The same handle can name a volume.
+        # Keep each queried component alive with an atomic add.
+        import dmsh_reflect
+        mov = (0x000fe20000000f00, 0x0100000000107a02)    # MOV R16, c[4][0]
+        mask_id = (0x000fe400078ec0ff, 0x00007fff10107812)    # R16 &= 0x7fff
+        r2ur = (0x000fe20000000000, 0x00000000100673c2)    # R2UR UR6, R16
+        for mask, query in ((1, 0), (4, 0), (8, 0), (4, 1)):
+            with self.subTest(mask=mask, query=query):
+                msl = self.translate(inst(*mov) + inst(*mask_id) + inst(*r2ur) +
+                                     inst(0x000f4200080000ff | mask << 8, 0x00000600ff0a7f6f | query << 62) +
+                                     inst(SUATOM[0] | 1 << 57, 0x00000c0a030c7593) + inst(*EXIT))  # wait for TXQ's scoreboard 5
+                self.assertRegex(msl, r'nvn_texture_query\s*\[\[id\(')
+                self.assertFalse(self.res['textures'])
+                binds = dmsh_reflect.reflect('test', 'cs', msl, self.res)
+                self.assertEqual([b['kind'] for b in binds if b['msl_name'] == 'nvn_texture_query'], ['tex_query'])
 
     def test_lod_query_handle_forms_translate(self):   # TMML through a uniform register and a register (Kirby Air Riders' 4,776 pixel shaders, as encoded there)
         for code in ((0x000f4200080002ff, 0x600004ff20277f69), (0x000f4200000002ff, 0x68000018141d736a)):
@@ -173,13 +186,82 @@ class Suatom(Translated):
         self.assertIn('atomic_fetch_or', msl)
         self.assertIn('cp_i_cb3_', msl)
 
+    def test_signed_buffer_image_reductions(self):
+        # SURED.D.1D_BUFFER.MIN/MAX.S32, with a negative value and the handle in R12.
+        code = inst(*self.MOV_R12_C3) + inst(0x000fe20000000f00, 0xfffffffe00077802)
+        code += inst(0x000fe2000090e20c, 0x20000007060073a0)
+        code += inst(0x000fe2000110e20c, 0x20000007060073a0) + inst(*EXIT)
+        msl = self.translate(code, atomics=True)
+        self.assertRegex(msl, r'texture_buffer<int, access::read_write> cp_i\w*_r32i')
+        for op in ('min', 'max'):
+            self.assertRegex(msl, rf'_r32i\.atomic_fetch_{op}\([^\n]*-2')
+
     def test_sured_takes_its_operation(self):   # SURED.OR.U32 as Yoshi and the Mysterious Book's compute shaders encode it, in bank 3
         self.assertIn('atomic_fetch_or', self.translate(inst(0x000fe2000310e000, 0xa0c002010800759f) + inst(*EXIT)))
 
     def test_add_u32_on_a_1d_image(self):
         msl = self.translate(inst(*SUATOM) + inst(*EXIT))
         self.assertIn('atomic_fetch_add', msl)   # native (the build's options) or through spirv-cross's buffer alias (these defaults)
+
+
+class DynamicImages(Translated):
+    """Non-atomic storage images whose handle cannot be traced to one constant-buffer word (from c2, a game UBO, or computed/memory values) index the image pool (1048576 entries)."""
+    SUST_3D_R12 = (0x000fe20000000f0c, (5 << 61) | (4 << 32) | 0x799c)     # SUST.P.3D [R0], R4, R12 (formatted, RGBA mask 0xf, handle in Rc=R12)
+    SUST_BUF_R12 = (0x000fe20000000f0c, (1 << 61) | (4 << 32) | 0x799c)    # SUST.P.1D_BUFFER [R0], R4, R12
+    SULD_3D_R12 = (0x000fe20000000f0c, (5 << 61) | (4 << 16) | 0x7998)     # SULD.P.3D R4, [R0], R12
+    P0 = (0x000fda0003f06070, 0x00c0060005007a0c)                          # P0 = R5 >= c3[0x18]
+    MOV_R12_C4 = (0x000fe20000000f00, 0x01000000000c7a02)                  # R12 = c4[0]
+    AND_R12 = (0x000fe400078ec0ff, 0x00007fff0c0c7812)                     # R12 = R12 & 0x7fff (computed handle, not a CB word)
+    MOV_R12_IMG0_P0 = (0x000fe20000000f00, 0x00000a00000c0a02)             # @P0  MOV R12, c0[0x28] (image slot 0 via AMapC0 -> c2)
+    MOV_R12_IMG1_NP0 = (0x000fe20000000f00, 0x00000c00000c8a02)            # @!P0 MOV R12, c0[0x30] (image slot 1 via AMapC0 -> c2)
+
+    def test_computed_3d_image_store_indexes_image_pool(self):
+        msl = self.translate(inst(*self.MOV_R12_C4) + inst(*self.AND_R12) + inst(*self.SUST_3D_R12) + inst(*EXIT))
+        self.assertIn('array<texture3d<float, access::write>, 1048576> cp_i3d_cb0_40000000_', msl)
+        sys.path.insert(0, str(TOOLS)); import dmsh_reflect, dmsh_abi as abi
+        rewritten = dmsh_reflect.pool_arrays(msl)
+        b = {e['msl_name']: e for e in dmsh_reflect.reflect('k', 'cs', rewritten, self.res)}
+        self.assertEqual(b['cp_i3d_cb0_40000000_']['kind'], abi.KIND_IMG_POOL)
+
+    def test_c2_picked_3d_image_store_indexes_image_pool(self):
+        # Picking between two c2 image slots at run time also uses the image pool (no tex_dyn_slots key needed)
+        msl = self.translate(inst(*self.P0) + inst(*self.MOV_R12_IMG0_P0) + inst(*self.MOV_R12_IMG1_NP0) + inst(*self.SUST_3D_R12) + inst(*EXIT))
+        self.assertIn('array<texture3d<float, access::write>, 1048576> cp_i3d_cb0_40000000_', msl)
+        self.assertNotIn(', 32> cp_i3d_cb0_40000000_', msl)
+
+    def test_buffer_image_store_indexes_image_pool_with_bias(self):
+        # Dynamic 1D buffer image (Persona 3 Reload's cp_ib_cb0_40000000_): pooled and rewritten to dm_buffer_write
+        msl = self.translate(inst(*self.MOV_R12_C4) + inst(*self.AND_R12) + inst(*self.SUST_BUF_R12) + inst(*EXIT))
+        self.assertIn('array<texture_buffer<float, access::write>, 1048576> cp_ib_cb0_40000000_', msl)
+        sys.path.insert(0, str(TOOLS)); import dmsh_reflect, dmsh_abi as abi
+        rewritten = dmsh_reflect.pool_arrays(msl)
+        self.assertIn('dm_buffer_write(', rewritten)
+        b = {e['msl_name']: e for e in dmsh_reflect.reflect('k', 'cs', rewritten, self.res)}
+        self.assertEqual(b['cp_ib_cb0_40000000_']['kind'], abi.KIND_IMG_POOL)
+
+    def test_readonly_image_load_indexes_image_pool(self):
+        # Read-only SULD through a computed handle: reflects as img_pool (not tex_pool)
+        msl = self.translate(inst(*self.MOV_R12_C4) + inst(*self.AND_R12) + inst(*self.SULD_3D_R12) + inst(SUATOM[0], 0x00000c04030c7593) + inst(*EXIT))
+        self.assertIn('array<texture3d<float>, 1048576> cp_i3d_cb0_40000000_', msl)
+        sys.path.insert(0, str(TOOLS)); import dmsh_reflect, dmsh_abi as abi
+        rewritten = dmsh_reflect.pool_arrays(msl)
+        self.assertNotIn('dm_pool_mark', rewritten)
+        b = {e['msl_name']: e for e in dmsh_reflect.reflect('k', 'cs', rewritten, self.res)}
+        self.assertEqual(b['cp_i3d_cb0_40000000_']['kind'], abi.KIND_IMG_POOL)
         self.assertIn('cp_i_tcb_4A_r32ui', msl)   # image slot 1 (c2 0x128), a 32-bit unsigned image
+
+    def test_image_load_takes_its_handle_from_a_uniform_register(self):
+        mov_handle = (0x000fe20000000000, 0x000000000c0473c2)   # R2UR UR4, R12
+        load = (0x000f6200081e0f00, 0x6000040002047f97)         # SULD.P.2D.IGN R4, [R2], UR4
+        consume = (0x020ea200001ee000, 0x00000c04030c7593)      # add R4 into a bound image after the load's barrier
+        msl = self.translate(b''.join(inst(*i) for i in (self.MOV_R12_C4, self.AND_R12, mov_handle, load, consume, EXIT)))
+        self.assertIn('array<texture2d<float>, 1048576> cp_i2d_cb0_40000000_', msl)
+
+    def test_image_store_takes_its_handle_from_a_uniform_register(self):
+        mov_handle = (0x000fe20000000000, 0x000000000c0473c2)   # R2UR UR4, R12
+        store = (0x0001e20008100f00, 0x6000040402007f9b)        # SUST.P.2D.IGN [R2], R4, UR4
+        msl = self.translate(b''.join(inst(*i) for i in (self.MOV_R12_C4, self.AND_R12, mov_handle, store, EXIT)))
+        self.assertIn('array<texture2d<float, access::write>, 1048576> cp_i2d_cb0_40000000_', msl)
 
     def test_images_come_after_the_separate_handles(self):   # 1 texture, 1 separate texture, 1 separate sampler from 0x10: word 12 (0x30) is image slot 1 still, past both tables (Star Fox's 1002069a331ceded)
         msl = self.translate(inst(*SUATOM) + inst(*EXIT), nvn2_cs=[0, 0, 1, 0x40, 0, 1, 1])
@@ -222,6 +304,15 @@ class Bmsk(Translated):
 
     def test_a_wrapping_mask_tests_only_their_sum(self):
         self.assertEqual(self.msl(self.WRAP).count('>= 32u'), 1)
+
+    def test_uniform_masks_use_uniform_sources_and_destination(self):
+        to_uniform = inst(0x000fe20000000000, 0x00000000030373c2) + inst(0x000fe20000000000, 0x00000000040473c2)
+        from_uniform = inst(0x000fe20000000f00, 0x0000000600037c02)   # MOV R3, UR6
+        for name, lo, expected_checks in (('register', 0x000000040306729b, 3), ('immediate', 0x000000070306789b, 1)):
+            with self.subTest(form=name):
+                mask = inst(0x000fe40008000000, lo)   # UBMSK UR6, UR3, UR4 or 7
+                msl = self.translate(self.MOVS + to_uniform + mask + from_uniform + inst(*SUATOM) + inst(*EXIT))
+                self.assertGreaterEqual(msl.count('>= 32u'), expected_checks)
 
 
 @unittest.skipUnless(os.environ.get('DMSH_TEST_XLATE'), 'set DMSH_TEST_XLATE to the offline translator')
@@ -377,6 +468,19 @@ class StageMemory(Translated):
     def test_input_is_at_its_offset(self):   # 0x10 + 0x20
         self.assertRegex(self.msl(self.INPUT, self.KEEP_R19), r'as_type<float>\(_\d+\[12\]\)')
 
+    def test_spilled_stage_input_uses_its_own_shared_memory_for_all_widths(self):
+        # With stage_input_words > 0, ISBERD modes 0x38 (B32), 0x34 (U16) and 0x30 (U8) read from dm_stage_in at byte offset [Ra + imm], separate from stage_memory.
+        for mode, offset, bits in ((0x38, 0x20, 32), (0x34, 0x22, 16), (0x30, 0x23, 8)):
+            read = (self.INPUT[0] & ~0xff00 | mode << 8, self.INPUT[1] & ~(0xffffff << 40) | offset << 40)
+            src = self.translate(inst(*read) + inst(*self.KEEP_R19) + inst(*EXIT),
+                                 stage_memory=[0, 0x10, 0x10, 0x400], stage_input_words=6976, shared=0x800)
+            self.assertIn('threadgroup spvUnsafeArray<uint, 512>', src)
+            self.assertIn('threadgroup spvUnsafeArray<uint, 6976>', src)
+            self.assertIn('[8]', src)   # 0x20 >> 2 = 8 (no stage[1] offset added)
+            if bits < 32:
+                self.assertRegex(src, rf'uint\(as_type<int>\(\w+\)\) >> uint\({(offset & 3) * 8}\)')
+                self.assertIn(f'& {(1 << bits) - 1};', src)
+
     def test_subword_inputs_are_unsigned_and_keep_the_byte_offset(self):
         # Fast Fusion reads packed U16 entries with mode 0x34. The high half of word 12 must stay unsigned, as must an U8 input at its own byte within the word.
         for mode, offset, bits in ((0x34, 0x22, 16), (0x30, 0x23, 8)):
@@ -391,11 +495,11 @@ class StageMemory(Translated):
             write = (self.PAYLOAD[0] & ~0xff00 | mode << 8, self.PAYLOAD[1])
             self.assertRegex(self.msl(write), rf'void dmsh_shared_store{bits}_\d+\(')
 
-    def test_subword_vertex_records_keep_the_offset_within_the_word(self):
-        # A U16 output read at byte 0x202 must read the high half of its remapped SoA word, not its low half.
+    def test_subword_non_skew_output_read_keeps_offset(self):
+        # A U16 non-skew (0xb4) read at byte 0x202 reads the high half of word (0x120 + 0x202) >> 2 = 200 directly in stage memory.
         read = (self.READBACK[0] & ~0xff00 | 0xb400, self.READBACK[1] & ~(0xffffff << 40) | 0x202 << 40)
-        src = self.translate(inst(*read) + inst(*self.KEEP_R8) + inst(*EXIT), stage_memory=[0, 0x10, 0x120, 0x400, 0x200, 6, 128 * 24], shared=0x800)
-        self.assertIn('[72]', src)
+        src = self.translate(inst(*read) + inst(*self.KEEP_R8) + inst(*EXIT), stage_memory=[0, 0x10, 0x120, 0x400], shared=0x800)
+        self.assertIn('[200]', src)
         self.assertIn('>> uint(16)', src)
         self.assertIn('& 65535;', src)
 
@@ -411,23 +515,25 @@ class StageMemory(Translated):
     def test_the_zero_count_is_left_out(self):   # threads are not in step on Metal: it could land after the real count, and the stage memory starts at zero
         without = self.msl(self.COUNT)
         with_zero = self.msl(self.COUNT_ZERO, self.COUNT)
-        self.assertEqual(without.count('atomic_compare_exchange'), with_zero.count('atomic_compare_exchange'))
+        self.assertEqual(without, with_zero)
+        self.assertIn('[256] =', without)   # 0x400 >> 2 = 256, big-endian 32-bit word 0 (count in byte 3)
+        self.assertIn('<< 24', without)
+
+    def test_packed_prim_word_store_byte_swaps_into_prim_word(self):   # mode 0x88 at [R5 + 7] (Kunitsu-Gami 53c9b74aa94e1ca8): four packed index bytes into (stage[3] + R5 + 7) >> 2
+        packed = (self.COUNT[0], (self.COUNT[1] & ~((0xffffff << 40) | (0xff << 24))) | (7 << 40) | (5 << 24))
+        src = self.msl(packed)
+        self.assertNotIn('atomic_compare_exchange', src)
+        self.assertIn('+ 1031', src)   # 0x400 + 7
+        self.assertIn('<< 24', src)
+        self.assertIn('>> uint(24)', src)
 
     def test_a_byte_goes_through_its_word_atomically(self):   # neighbouring threads write neighbouring bytes; the shader build makes the helper's loop one byte store (test_dmsh_shared_store.py)
         self.assertIn('atomic_compare_exchange', self.msl(self.INDEX))
 
-    def test_vertex_records_go_to_their_soa_word(self):   # a mesh shader's mode 0xb8 (PRAGMATA 6adf14e9a4100082): records of 6 words from 0x200, 128 vertices
-        mesh = self.translate(inst(*self.PAYLOAD) + inst(*EXIT), stage_memory=[0, 0x10, 0x120, 0x400, 0x200, 6, 128 * 24], shared=0x800)
-        self.assertRegex(mesh, r'< 3072u')       # inside the 128 * 24 bytes of records only
-        self.assertRegex(mesh, r'\* 43691u?\b')   # v = w * ceil(2^18 / 6) >> 18
-        self.assertRegex(mesh, r'\* 768u?\b')     # a block of 32 vertices: 6 components of 0x80 bytes
-        self.assertNotRegex(self.msl(self.PAYLOAD), r'43691')   # a task's mode 0xb8 is its payload, as before
-
-    def test_vertex_records_of_many_components_divide_exactly(self):   # 51 components, 160 vertices: the reciprocal gives vertex 109 for word 5609 (110 * 51 = 5610 > 5609 >= 109 * 51 + 50)
-        mesh = self.translate(inst(*self.PAYLOAD) + inst(*EXIT), stage_memory=[0, 0x10, 0x120, 0x400, 0x200, 51, 160 * 4 * 51], shared=0x8000)
-        self.assertRegex(mesh, r'< 32640u')                    # inside the records only
-        self.assertNotRegex(mesh, r'\* %du?\b' % (((1 << 18) + 50) // 51))   # no reciprocal
-        self.assertRegex(mesh, r'/ 51\b')                      # an integer division
+    def test_non_skew_output_stores_stay_in_their_own_area(self):   # mode 0xb8 in a mesh shader writes directly at stage[2] + addr (separate from 0xf8 SoA outputs; control +0x5c reserves space before prim)
+        mesh = self.translate(inst(*self.PAYLOAD) + inst(*EXIT), stage_memory=[0, 0x10, 0x120, 0x800], shared=0xa00)
+        self.assertIn('+ 304', mesh)   # 0x120 + 0x10 directly, with no AoS-to-SoA remap into 0xf8 vertex blocks
+        self.assertNotRegex(mesh, r'43691')
 
     def test_outside_a_task_or_mesh_shader_it_is_refused(self):
         with self.assertRaises(AssertionError) as e: self.translate(inst(*self.PAYLOAD) + inst(*EXIT))
@@ -575,6 +681,17 @@ class Shared(Translated):
         store = msl.index('[8] = ')   # the STS after it: byte 0x20, word 8
         self.assertEqual(len(barriers), 2, msl)
         self.assertTrue(reads and barriers[0] < reads[0] and reads[-1] < barriers[1] < store, msl)
+
+    # ... and on macOS 27 (an M2 Pro) the second of them does not wait for the reads: the build's rewrite has both order device memory as well
+    # (dm/gfx/tests/test_dmsh_ldsm_barriers.py; Tears of the Kingdom - Switch 2 Edition's movie network wrote channels 10 and 11 of whole threadgroups wrong, elsewhere each run)
+    def test_the_build_s_rewrite_takes_both_brackets(self):
+        import dmsh_rewrite
+        msl = dmsh_rewrite.ldsm_barriers(self.msl(mov(3, 0x40), inst(*self.LDSM_MT88), sts(0x20, 20)))
+        barriers = [m.start() for m in re.finditer(re.escape(dmsh_rewrite.LDSM_BARRIER_DEVICE), msl)]
+        reads = [m.start() for m in re.finditer(r'spvSubgroupShuffle\(', msl)]
+        self.assertEqual(len(barriers), 2, msl)
+        self.assertNotIn(dmsh_rewrite.LDSM_BARRIER, msl)
+        self.assertTrue(reads and barriers[0] < reads[0] and reads[-1] < barriers[1], msl)
 
 
 class Pokopia(Translated):

@@ -119,10 +119,10 @@ class WorkerTests(unittest.TestCase):
         class G:
             def table(self,n):return d/n
         progress=self.root/'repo'/'shader-progress.json';progress.parent.mkdir(parents=True,exist_ok=True)
-        watch=build.ShaderProgress(G(),repo,self.root/'repo'/'cache')
-        self.assertEqual((watch.progress,watch()['done'],watch()['total']),(progress,0,2))
+        watch=build.ShaderProgress(G(),repo,self.root/'repo'/'cache',progress)
+        self.assertEqual(watch()['step'],'Preparing shader compiler')
         watch.progress.write_text(json.dumps({'step':'cache check','done':2,'total':2,'cached':0}))
-        self.assertEqual(watch()['done'],0)
+        self.assertEqual(watch()['step'],'Checking shader cache')
         watch.progress.write_text(json.dumps({'step':'compiling','done':1,'total':2,'cached':0}))
         self.assertEqual((watch()['done'],watch()['total']),(1,2))
 

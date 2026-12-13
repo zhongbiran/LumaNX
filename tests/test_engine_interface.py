@@ -85,6 +85,9 @@ class EngineInterfaceTests(unittest.TestCase):
             name = node.func.attr
             if name not in self.functions:
                 continue
+            # Runtime fixtures exercise the engine-version-specific positional tail.
+            if any(isinstance(argument, ast.Starred) for argument in node.args):
+                continue
             splat = any(keyword.arg is None for keyword in node.keywords)
             why = mismatch(self.functions[name], node.args, node.keywords, splat)
             self.assertIsNone(why, f'{path.name}:{node.lineno} up.{name}(): {why}')
