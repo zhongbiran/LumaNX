@@ -24,6 +24,7 @@ struct ImportPreviewEntry: Decodable, Identifiable {
         let version: Int
         let display: String?
         let titleId: String
+        let baseId: String?
         let name: String?
         let standaloneBytes: Int64?
     }
@@ -39,6 +40,8 @@ struct ImportPreviewEntry: Decodable, Identifiable {
     let packages: [Package]
     let requirements: [String]?
     let allowsPackageSelection: Bool?
+    let allowsIndependentInstall: Bool?
+    let canCopySave: Bool?
     let metadataDeferred: Bool?
     let error: String?
 }
@@ -48,6 +51,37 @@ struct ImportReview: Identifiable {
     let libraryId: String
     let entries: [ImportPreviewEntry]
     var previousSelections: [String:[String]] = [:]
+    var previousIndependentNups: [String:Bool] = [:]
+
+    func versionWarnings(for entry: ImportPreviewEntry, games: [Game], selectedKeys: Set<String>?) -> [String] {
+        guard entry.error == nil else { return [] }
+        let packages = entry.packages.filter { selectedKeys?.contains($0.key) ?? true }
+        var messages: [String] = []
+        for package in packages {
+            guard let game = games.first(where: { $0.id == package.baseId }) else { continue }
+            let version = "v\(package.version)"
+            if game.packages.contains(where: {
+                $0.titleId == package.titleId && $0.type == package.type && $0.version == package.version
+            }) {
+                messages.append(String(format:L("版本 %@ 已在游戏库中。"),version))
+            }
+            guard ["base","update"].contains(package.type),
+                  !packages.contains(where: {
+                      $0.baseId == package.baseId && ["base","update"].contains($0.type) && $0.version > package.version
+                  }) else { continue }
+            var knownVersions = game.packages.filter { ["base","update"].contains($0.type) }.map(\.version)
+            if game.ready == true, let label = game.runtimeInternalVersion ?? game.runtimeVersion,
+               label.hasPrefix("v"), let installed = Int(label.dropFirst()) {
+                knownVersions.append(installed)
+            }
+            if let latest = knownVersions.max(), latest > package.version {
+                messages.append(String(format:L("所选版本 %@ 早于已有版本 %@。"),version,"v\(latest)"))
+            }
+        }
+        var seen = Set<String>()
+        return messages.filter { seen.insert($0).inserted }
+    }
+
 }
 
 struct ImportReviewView: View {
@@ -55,12 +89,17 @@ struct ImportReviewView: View {
     let review: ImportReview
     @State private var selected: Set<String>
     @State private var prepare: Bool
+    @State private var independentByPath: [String:Bool]
     @State private var packagesByPath: [String:Set<String>]
 
     init(review: ImportReview, prepare: Bool) {
         self.review = review
         _selected = State(initialValue:Set(review.entries.filter { $0.error == nil }.map(\.path)))
         _prepare = State(initialValue:prepare)
+        _independentByPath = State(initialValue:Dictionary(uniqueKeysWithValues:review.entries.compactMap { entry in
+            guard entry.allowsIndependentInstall == true, let copy = review.previousIndependentNups[entry.path] else { return nil }
+            return (entry.path, copy && entry.canCopySave == true)
+        }))
         _packagesByPath = State(initialValue:Dictionary(uniqueKeysWithValues:review.entries
             .filter { $0.allowsPackageSelection == true }
             .map { entry in
@@ -134,11 +173,30 @@ struct ImportReviewView: View {
                     if let bytes = selectedSize(for:entry), entry.allowsPackageSelection == true {
                         Text(String(format:L("所选导入内容：%@"),sizeLabel(bytes))).fontWeight(.medium)
                     }
+                    if entry.allowsIndependentInstall == true {
+                        VStack(alignment:.leading,spacing:5) {
+                            Toggle(L("独立安装"),isOn:Binding(
+                                get:{ independentByPath[entry.path] != nil },
+                                set:{ independentByPath[entry.path] = $0 ? false : nil }
+                            ))
+                            if independentByPath[entry.path] != nil && entry.canCopySave == true {
+                                Toggle(L("从现有安装复制一次存档"),isOn:Binding(
+                                    get:{ independentByPath[entry.path] == true },
+                                    set:{ independentByPath[entry.path] = $0 }
+                                )).padding(.leading,20)
+                            }
+                        }.disabled(!selected.contains(entry.path) || entry.error != nil)
+                    }
                     if entry.metadataDeferred == true {
                         Text(L("此文件的详细内容将在导入时读取。"))
                     }
                     ForEach(Array((entry.requirements ?? []).enumerated()),id:\.offset) { _, warning in
                         Text(L(warning)).foregroundStyle(.orange)
+                    }
+                    if selected.contains(entry.path) && independentByPath[entry.path] == nil {
+                        ForEach(review.versionWarnings(for:entry,games:store.games,selectedKeys:packagesByPath[entry.path]),id:\.self) { warning in
+                            Label(warning,systemImage:"exclamationmark.triangle").foregroundStyle(.orange)
+                        }
                     }
                     if let error = entry.error { Text(L(error)).foregroundStyle(.red) }
                 }.font(.callout).padding(.vertical,6)
@@ -148,7 +206,8 @@ struct ImportReviewView: View {
                 Spacer()
                 Button(L("取消")) { store.importReview = nil }.keyboardShortcut(.cancelAction)
                 Button(L("导入所选内容")) {
-                    store.confirmImport(review,paths:selected,prepare:prepare,nupSelections:partialSelections)
+                    store.confirmImport(review,paths:selected,prepare:prepare,nupSelections:partialSelections,
+                                        independentNups:independentByPath.filter { selected.contains($0.key) })
                 }
                     .keyboardShortcut(.defaultAction)
                     .disabled(selected.isEmpty || invalidPackageSelection)

@@ -234,17 +234,18 @@ class DeriveProfile(Base):
         self.derive(); (self.pdir / 'pso_manifest.tsv').write_text('S\tk2\tpixel\n'); self.derive()
         self.assertEqual((self.pdir / 'pso_manifest.tsv').read_text(), 'S\tk2\tpixel\n')
 
-    def test_shader_only_derivation_preserves_builds_and_registered_patch_file(self):
+    def test_shader_only_derivation_preserves_builds_without_linking_patches(self):
         source = self.src / 'game.tsv'
         source.write_text(source.read_text() + f'build\tv65536\t1.1.0\tmain={BID2}\nshader_versions\tv0 v65536\n')
         patch = self.src / 'patches.py'; patch.write_text(f'CUTS = {{"{BID}": []}}\n')
         g = game.Game(self.src)
-        nsp.derive_profile(g, self.pdir, 'v65536', self.ex, ['main'], shader_only=True)
+        with mock.patch.object(Path, 'symlink_to', side_effect=OSError('no symlinks')):
+            nsp.derive_profile(g, self.pdir, 'v65536', self.ex, ['main'], shader_only=True)
         derived = game.Game(self.pdir)
         self.assertEqual(derived.rows, g.rows)
         self.assertEqual(derived.builds(), g.builds())
-        self.assertTrue((self.pdir / 'patches.py').is_symlink())
-        self.assertEqual((self.pdir / 'patches.py').resolve(), patch.resolve())
+        self.assertFalse((self.pdir / 'patches.py').exists())
+        self.assertFalse((self.pdir / 'patches.py').is_symlink())
         derived.table('shader_map.tsv').write_text('generated DLC shader rows\n')
         nsp.derive_profile(g, self.pdir, 'v65536', self.ex, ['main'], shader_only=True)
         self.assertEqual(derived.table('shader_map.tsv').read_text(), 'generated DLC shader rows\n')
@@ -575,7 +576,7 @@ class DeriveProfile(Base):
         args = nsp.parse_args([str(self.tmp), '-k', str(keys), '--platform', 'mac', '--provisional', '--profile-out', str(self.pdir.parent)])
         with mock.patch.object(nsp, 'find_repo', return_value=REPO), mock.patch.object(nsp, 'apple_silicon', return_value=True), \
              mock.patch.object(nsp, '_importable', return_value=True), mock.patch.object(nsp.shutil, 'which', return_value='/dotnet'), \
-             mock.patch.object(nsp, 'scan_nsps', return_value=(TID, fam)), mock.patch.object(nsp, 'decompress_nsz', return_value=fam), \
+             mock.patch.object(nsp, 'scan_nsps', return_value=(TID, fam)), \
              mock.patch.object(nsp, 'nsp_versions', side_effect=RuntimeError('profile selected')):
             with self.assertRaisesRegex(RuntimeError, 'profile selected'): nsp.main(args)
         self.assertFalse(key.exists())
@@ -801,7 +802,8 @@ class SplitShaders(Base):
         self.assertFalse(self.pkg.with_name('pkg.dlc.key').exists())
         derived = game.Game(self.pdir)
         self.assertEqual(derived.rows, g.rows)
-        self.assertEqual((self.pdir / 'patches.py').resolve(), patch.resolve())
+        self.assertFalse((self.pdir / 'patches.py').exists())
+        self.assertFalse((self.pdir / 'patches.py').is_symlink())
         for n in self.NAMES:
             self.assertEqual(g.table(n).read_text(), old[n])
             self.assertEqual(derived.table(n).read_text(), self.tables[n])
@@ -1416,6 +1418,16 @@ class LayerShaders(Base):
         write(cache, member, b'LOMS' + bytes(29) + b'\x01')
         self.assertNotEqual(nsp.layer_shader_content(root, 'vk'), initial)
 
+    def test_loose_vulkan_fsl_digest_tracks_shader_content(self):
+        root = self.tmp / 'fsl'; root.mkdir()
+        shader = root / 'pass.frag'
+        shader.write_bytes(b'@FSL' + bytes(64))
+        initial = nsp.layer_shader_content(root, 'vk')
+        (root / 'texture.bin').write_bytes(b'TEX0' + bytes(64))
+        self.assertEqual(nsp.layer_shader_content(root, 'vk'), initial)
+        shader.write_bytes(b'@FSL' + bytes(63) + b'\x01')
+        self.assertNotEqual(nsp.layer_shader_content(root, 'vk'), initial)
+
     def test_redumped_romfs_and_captures_invalidate_only_own_libraries(self):
         cap = self.ex / 'capture'; cap.mkdir(); (cap / 'shader.bin').write_bytes(b'shader')
         self.derive(); g = game.Game(self.pdir)
@@ -1920,7 +1932,7 @@ class BuildSources(unittest.TestCase):   # profile_guess.py build_sources reads 
         (self.game / 'ExeFS/main').write_bytes(b'code'); (self.game / 'RomFS.img').write_bytes(b'image')
         self.reader = self.t / 'reader.py'; self.reader.write_text('# the readers\n')
         self.calls, self.src = [], {'graphics': ('nvn', 'main imports nvnBootstrapLoader'), 'glslc_capture': (False, ''), 'ue_decode': (0, 'no shader code archive'), 'modules': (['main'], '')}
-        def read(exefs, romfs, mods, *, captured_gl): self.calls.append((exefs, romfs, list(mods), captured_gl)); return dict(self.src)
+        def read(exefs, romfs, mods, *, captured_gl, graphics=''): self.calls.append((exefs, romfs, list(mods), captured_gl, graphics)); return dict(self.src)
         for patch in (mock.patch.object(nsp, 'pg', mock.Mock(build_sources=read)), mock.patch.object(nsp, 'python_tool_files', lambda *a: [self.reader])):
             patch.start(); self.addCleanup(patch.stop)
 
@@ -1928,7 +1940,7 @@ class BuildSources(unittest.TestCase):   # profile_guess.py build_sources reads 
 
     def test_kept_while_the_image_the_modules_and_the_readers_are_the_same(self):
         self.assertEqual(self.sources(), self.src)
-        self.assertEqual(self.calls, [(self.game / 'ExeFS', nsp.rfs.source(self.game), ['main'], False)])
+        self.assertEqual(self.calls, [(self.game / 'ExeFS', nsp.rfs.source(self.game), ['main'], False, '')])
         got = self.sources(); self.assertEqual(len(self.calls), 1)   # from RomFS.img.sources
         self.assertEqual(got, self.src); self.assertEqual(got['graphics'][0], 'nvn'); self.assertIs(got['glslc_capture'][0], False)
         changes = (lambda: (self.game / 'RomFS.img').write_bytes(b'another image'), lambda: (self.game / 'ExeFS/main').write_bytes(b'c0de'),
@@ -1946,7 +1958,9 @@ class BuildSources(unittest.TestCase):   # profile_guess.py build_sources reads 
         self.sources()
         for _ in range(2):
             nsp.build_sources(REPO, self.game, ['main'], captured_gl=True)
-        self.assertEqual([call[-1] for call in self.calls], [False, True])
+        for _ in range(2):
+            nsp.build_sources(REPO, self.game, ['main'], graphics='vulkan')
+        self.assertEqual([(call[3], call[4]) for call in self.calls], [(False, ''), (True, ''), (False, 'vulkan')])
 
     def test_a_romfs_folder_is_read_each_time(self):
         (self.game / 'RomFS.img').unlink(); (self.game / 'RomFS').mkdir()

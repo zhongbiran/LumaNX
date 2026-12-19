@@ -106,6 +106,7 @@ class Context:
         if request['operation'] == 'import':
             self.job['importPaths'] = request.get('paths')
             self.job['nupSelections'] = request.get('nupSelections')
+            self.job['independentNups'] = request.get('independentNups')
         for field in ('ended','message','done','total','elapsed','diagnostics'): self.job.pop(field,None)
         atomic(self.jobpath, self.job)
         self.resource = Path(request.get('resources', Path(__file__).resolve().parents[1])).resolve()
@@ -146,9 +147,9 @@ class Context:
             if count is not None: self.count = count
         self.job.update(stage=name, stageIndex=self.number, stageCount=self.count); atomic(self.jobpath, self.job)
         self.emit('stage', name)
-    def check(self):
+    def check(self, *, check_library=True):
         if self.cancelled: raise Cancelled()
-        if self.r.get('libraryId') and read(self.library / '.nsmac-library.json', {}).get('id') != self.r['libraryId']:
+        if check_library and self.r.get('libraryId') and read(self.library / '.nsmac-library.json', {}).get('id') != self.r['libraryId']:
             raise Failure('游戏库磁盘已断开或位置发生变化，请重新连接后重试。')
     def progress(self, done, total): self.check(); self.emit(done=done, total=total, unit='B')
     def report(self, diagnostic):
@@ -186,7 +187,7 @@ class Context:
         env['PATH'] = str(self.runtime / 'bin') + ':' + str(self.runtime / 'python/bin') + ':/usr/bin:/bin:/usr/sbin:/sbin'
         if not self.runtime.exists(): env['PATH'] = str(Path(sys.executable).parent) + ':/opt/homebrew/bin:' + env['PATH']
         env['DEVELOPER_DIR'] = self.r.get('developerDir') or '/Applications/Xcode.app/Contents/Developer'
-        env['DOTNET_ROOT'] = str(self.runtime / 'dotnet') if self.runtime.exists() else '/usr/local/share/dotnet'
+        env['DOTNET_ROOT'] = str(self.runtime / 'dotnet') if (self.runtime / 'dotnet').exists() else '/usr/local/share/dotnet'
         env['DOTNET_ROOT_ARM64'] = env['DOTNET_ROOT']; env['DOTNET_MULTILEVEL_LOOKUP'] = '0'
         env['DOTNET_CLI_TELEMETRY_OPTOUT'] = '1'; env['DOTNET_SYSTEM_GLOBALIZATION_INVARIANT'] = '1'
         if game: env['DM_GAME'] = game

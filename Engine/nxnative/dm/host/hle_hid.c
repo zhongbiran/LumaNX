@@ -210,7 +210,7 @@ static void keys_parse(const char *spec) {
     if (!mixed && g_nsteps > 1) mergesort(g_steps, (size_t)g_nsteps, sizeof *g_steps, step_cmp);   // stable (BSD libc), and not quadratic for long interleaved repeats
 }
 // DM_KEYS=@<file>: the steps are read from the file (a DM_REC recording as it is). An environment value is capped by ARG_MAX (1 MiB for arguments and environment together on macOS,
-// about 40,000 recorded steps), and iOS's env.txt takes one line per switch; a relative path is from the working directory (Documents on iOS)
+// about 26,000 recorded steps of stick play, 40 bytes each), and iOS's env.txt takes one line per switch; a relative path is from the working directory (Documents on iOS)
 static char *keys_file(const char *path) {
     FILE *f = fopen(path, "rb"); if (!f) return NULL;
     char *text = NULL; size_t len = 0, cap = 0, n;
@@ -234,7 +234,8 @@ void hid_keys_init(void) {
     pthread_t th; if (g_nsteps && !pthread_create(&th, NULL, keys_main, NULL)) { pthread_detach(th); LOG("DM_KEYS: %d steps", g_nsteps); }
 }
 
-// DM_CTL=<file> (Mac, for driving a game step by step from a shell): the host reads the lines appended to the file (polled every 100 ms) and acts on each at once:
+// DM_CTL=<file> (for driving a game step by step from a shell on the Mac, or on an iPhone by pushing a longer copy over the file in Documents: it is opened again at
+// every poll and read on from the last offset, docs/agents/05-debugging.md): the host reads the lines appended to the file (polled every 100 ms) and acts on each at once:
 //   "key[+key][~hold]" presses as a DM_KEYS step does (hold 0.15 s by default), "shot <path>" saves the next presented frame as a PNG (dm_gfx_shot_at), "passdump <n>" dumps the
 //   render passes of the next n frames as DM_NVN_PASSDUMP does (to stderr, the run's log), "texdump <path with %d>" saves the colour targets of the next frame as DM_NVN_TEXDUMP does,
 //   "env KEY=VALUE" sets a switch read at the time of use (DM_NVN_SNAPRAW for the next texdump), "cvarf <main offset> <value>" sets an Unreal float console variable
@@ -534,12 +535,13 @@ void dm_pad_players(uint32_t mask) {
 // presents, while seconds from host start drift with load. A state is stamped with the frame of the game's reads that saw it (rec_read, called by fill for player 1), not with the
 // moment it arrived, and the replay applies it at the reads of that frame (keys_sync): frame N of the replay reads what frame N of the recording read. Within one frame the
 // buttons of all its reads are ORed (a press that came and went between two reads reached the game through the press latch) and the sticks and the touch are the last read's.
-// Sticks in hundredths of full tilt (L<x>/<y>, R<x>/<y>, what DM_KEYS reads back exactly), recorded again when an axis moves REC_STICK_STEP hundredths or leaves or comes back to the
-// centre; the touchscreen as its first finger (T<x>x<y> in thousandths of the picture), recorded again when it moves REC_TOUCH_STEP thousandths, taken at player 1's controller reads
+// Sticks at the controller's full resolution (L<x>/<y>, R<x>/<y> in six decimals of full tilt, which DM_KEYS reads back to the same axis value), recorded again whenever
+// an axis changes, so a replay gives each frame's reads the stick value the recorded frame's last read saw; the touchscreen as its first finger (T<x>x<y> in thousandths of the picture),
+// recorded again when it moves REC_TOUCH_STEP thousandths, taken at player 1's controller reads
 // (a touch that came and went between two of them counts once). The reading thread takes a mutex, compares and formats into memory; a writer thread appends that to the file every
 // REC_FLUSH_MS (no file I/O on an input or guest thread). Off, a read costs one branch
-enum { REC_STICK_STEP = 2, REC_TOUCH_STEP = 5, REC_FLUSH_MS = 250 };
-typedef struct { uint64_t btn; int32_t q[4]; int touch; int32_t tx, ty; } rec_state;   // q: the sticks in hundredths; tx, ty: thousandths
+enum { REC_TOUCH_STEP = 5, REC_FLUSH_MS = 250 };
+typedef struct { uint64_t btn; int32_t q[4]; int touch; int32_t tx, ty; } rec_state;   // q: the sticks in axis units (±DM_STICK_MAX); tx, ty: thousandths
 static _Atomic int g_rec_on;
 static pthread_mutex_t g_rec_mu = PTHREAD_MUTEX_INITIALIZER, g_rec_io = PTHREAD_MUTEX_INITIALIZER;
 static rec_state g_rec_cur; static uint64_t g_rec_from;   // the open state and the frame it began
@@ -552,17 +554,17 @@ static int rec_idle(const rec_state *s) { return !s->btn && !s->q[0] && !s->q[1]
 static int rec_same(const rec_state *a, const rec_state *b) {   // within the recording's steps
     if (a->btn != b->btn || a->touch != b->touch) return 0;
     if (a->touch && (abs(a->tx - b->tx) >= REC_TOUCH_STEP || abs(a->ty - b->ty) >= REC_TOUCH_STEP)) return 0;
-    for (int i = 0; i < 4; i++) if (!a->q[i] != !b->q[i] || abs(a->q[i] - b->q[i]) >= REC_STICK_STEP) return 0;
+    for (int i = 0; i < 4; i++) if (a->q[i] != b->q[i]) return 0;
     return 1;
 }
-// One state as DM_KEYS keys ("A+ZR+L0.50/-0.25+T0.250x0.750"); returns the length
+// One state as DM_KEYS keys ("A+ZR+L0.500015/-0.250008+T0.250x0.750"); returns the length
 static int rec_keys(const rec_state *s, char *out, size_t cap) {
     int n = 0;
     #define PUT(fmt, ...) do { int w_ = snprintf(out + n, cap - (size_t)n, "%s" fmt, n ? "+" : "", ##__VA_ARGS__); if (w_ > 0 && (size_t)(n + w_) < cap) n += w_; } while (0)
     for (size_t b = 0; b < sizeof key_names / sizeof *key_names; b++) if (key_names[b] && (s->btn >> b & 1)) PUT("%s", key_names[b]);
     if (s->btn & DM_BTN_SHAKE) PUT("Shake");
-    if (s->q[0] || s->q[1]) PUT("L%.2f/%.2f", s->q[0] / 100.0, s->q[1] / 100.0);
-    if (s->q[2] || s->q[3]) PUT("R%.2f/%.2f", s->q[2] / 100.0, s->q[3] / 100.0);
+    if (s->q[0] || s->q[1]) PUT("L%.6f/%.6f", s->q[0] / (double)DM_STICK_MAX, s->q[1] / (double)DM_STICK_MAX);
+    if (s->q[2] || s->q[3]) PUT("R%.6f/%.6f", s->q[2] / (double)DM_STICK_MAX, s->q[3] / (double)DM_STICK_MAX);
     if (s->touch) PUT("T%.3fx%.3f", s->tx / 1000.0, s->ty / 1000.0);   // fixed decimals: "0x…" would read as a hexadecimal number
     #undef PUT
     return n;
@@ -585,7 +587,7 @@ static void rec_frame_done(void) {   // the reads of frame g_rec_at are over: it
 // A read of player 1 (fill): btn and a are what it composed from the physical sources, before the scripted path joins
 static void rec_read(uint64_t btn, const int32_t a[4]) {
     rec_state s = {btn};
-    for (int i = 0; i < 4; i++) { long q = lrint(a[i] * 100.0 / DM_STICK_MAX); s.q[i] = (int32_t)(q < -100 ? -100 : q > 100 ? 100 : q); }
+    for (int i = 0; i < 4; i++) s.q[i] = a[i] < -DM_STICK_MAX ? -DM_STICK_MAX : a[i] > DM_STICK_MAX ? DM_STICK_MAX : a[i];
     pthread_mutex_lock(&g_rec_mu);
     uint64_t f = dm_guest_frame();
     if (g_rec_have && f != g_rec_at) rec_frame_done();
@@ -762,16 +764,7 @@ uint64_t dm_cheats_keys(void) {
         uint64_t v = atomic_load(&g_pad_axes[p]); for (int i = 0; i < 4; i++) a[i] = pick(a[i], ax(v, i));
     }
     uint64_t k = atomic_load(&g_axes); for (int i = 0; i < 4; i++) a[i] = pick(a[i], ax(k, i));
-    b &= 0xffffull;
-    if (a[0] < -STICK_THRESH) b |= 1u << 16;
-    if (a[1] > STICK_THRESH) b |= 1u << 17;
-    if (a[0] > STICK_THRESH) b |= 1u << 18;
-    if (a[1] < -STICK_THRESH) b |= 1u << 19;
-    if (a[2] < -STICK_THRESH) b |= 1u << 20;
-    if (a[3] > STICK_THRESH) b |= 1u << 21;
-    if (a[2] > STICK_THRESH) b |= 1u << 22;
-    if (a[3] < -STICK_THRESH) b |= 1u << 23;
-    return b;
+    return (b & 0xffffull) | stick_dirs(a);
 }
 // GetNpadStates(out, n, id): newest first, n entries: the current state repeated with consecutive sampling numbers. The host keeps no history, but on hardware the
 // 16-entry history is always full, and games read all of it whatever count comes back: Super Mario Odyssey (main+0x93fc20) polls every controller slot each frame, which advances
@@ -1985,6 +1978,14 @@ HLE_FORCE("_ZN2nn3hid21IsSixAxisSensorAtRestERKNS0_19SixAxisSensorHandleE", "six
     if (motion_live(pl, &ms)) return fabsf(ms.gyro[0]) + fabsf(ms.gyro[1]) + fabsf(ms.gyro[2]) < 0.01f && !(pl == 0 && shaking(guest_ns()));
     return pl != 0 || !shaking(guest_ns());
 }
+// SDK 4's ConsoleSixAxisSensor is the console's built-in sensor, separate from the Npad sensors.
+// The SDK's standard getter writes the 32-bit handle 0x13. The host provides no console sensor to
+// activate, so these calls leave Npad motion alone.
+HLE_FORCE("_ZN2nn3hid30InitializeConsoleSixAxisSensorEv", "initialize the console's built-in motion sensor; not provided by the host", void, h_hid_ConsoleSensorInit, void) {}
+HLE_FORCE("_ZN2nn3hid22GetSixAxisSensorHandleEPNS0_26ConsoleSixAxisSensorHandleE", "return the console's built-in motion sensor handle (0x13)", void, h_hid_ConsoleSensorHandle, uint32_t *out) { if (out) *out = 0x13; }
+HLE_FORCE("_ZN2nn3hid18StartSixAxisSensorERKNS0_26ConsoleSixAxisSensorHandleE", "start the console's built-in motion sensor; not provided by the host", void, h_hid_ConsoleSensorStart, const uint32_t *handle) { (void)handle; }
+HLE_FORCE("_ZN2nn3hid17StopSixAxisSensorERKNS0_26ConsoleSixAxisSensorHandleE", "stop the console's built-in motion sensor; not provided by the host", void, h_hid_ConsoleSensorStop, const uint32_t *handle) { (void)handle; }
+
 // The console's own six-axis sensor (SevenSixAxisSensor, the body's orientation in handheld mode; The Legend of Zelda: Breath of the Wild): takes a work buffer and is switched through the hid service. The host provides none: switching succeeds, 0 states
 HLE_FORCE("_ZN2nn3hid28InitializeSevenSixAxisSensorEPvm", "console six-axis sensor initialization; not provided by the host", Result, h_hid_SevenInit, void *buf, size_t n) { (void)buf; (void)n; return RES_OK; }
 HLE_FORCE("_ZN2nn3hid26FinalizeSevenSixAxisSensorEv", "console six-axis sensor", Result, h_hid_SevenFini, void) { return RES_OK; }

@@ -97,11 +97,14 @@ struct ContentView: View {
                     }.frame(maxWidth:.infinity,maxHeight:.infinity)
                 } else {
                     List(selection:$store.selectedGame) {
-                        ForEach(store.games.filter {search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) || $0.id.contains(search)}) { game in
+                        ForEach(store.games.filter {search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) || ($0.titleId ?? $0.id).localizedCaseInsensitiveContains(search)}) { game in
                             HStack(spacing:16) {
-                                GameCover(game:game,library:store.libraryURL).frame(width:76,height:76).clipShape(RoundedRectangle(cornerRadius:12)).accessibilityHidden(true)
+                                GameCover(game:game,library:store.libraryURL).frame(width:76,height:76).clipShape(RoundedRectangle(cornerRadius:12)).accessibilityHidden(true).coverMenu(game)
                                 VStack(alignment:.leading,spacing:8) {
                                     Text(game.name).font(.headline).lineLimit(2)
+                                    if game.titleId != nil {
+                                        Text(L("独立安装")).font(.caption).foregroundStyle(.secondary)
+                                    }
                                     let runtime = game.runtimeVersionLabel
                                     Text(runtime.map { String(format:L("运行版本 %@"),$0) } ?? (game.display.isEmpty ? L("版本待识别") : game.display))
                                         .font(.caption).foregroundStyle(.secondary)
@@ -122,7 +125,7 @@ struct ContentView: View {
                                 Image(systemName:game.ready == true ? "checkmark.circle.fill" : "arrow.down.circle").foregroundStyle(game.ready == true ? .teal : .secondary)
                             }.padding(12).padding(.vertical,3).tag(game.id).listRowSeparator(.hidden)
                         }
-                        if !search.isEmpty && !store.games.contains(where:{ $0.name.localizedCaseInsensitiveContains(search) || $0.id.contains(search) }) {
+                        if !search.isEmpty && !store.games.contains(where:{ $0.name.localizedCaseInsensitiveContains(search) || ($0.titleId ?? $0.id).localizedCaseInsensitiveContains(search) }) {
                             ContentUnavailableView.search(text:search)
                         }
                     }.id(Localization.language).listStyle(.inset).scrollContentBackground(.hidden)
@@ -132,6 +135,19 @@ struct ContentView: View {
             if let game = store.selected {GameDetail(game:game).frame(width:360).contentCard(22)}
         }.padding(24).onDrop(of:[UTType.fileURL],isTargeted:nil) { providers in
             let group=DispatchGroup();let urls=DroppedURLs();for provider in providers {group.enter();_ = provider.loadObject(ofClass:URL.self){url,_ in if let url{urls.append(url)};group.leave()}};group.notify(queue:.main){store.addGames(urls.result())};return true
+        }
+    }
+}
+extension View {
+    func coverMenu(_ game:Game) -> some View { modifier(CoverMenu(game:game)) }
+}
+struct CoverMenu: ViewModifier {
+    @EnvironmentObject var store:Store
+    let game:Game
+    func body(content:Content) -> some View {
+        content.contextMenu {
+            Button(L("更换封面…")) { store.chooseCover(game) }
+                .disabled(store.preferences.library.isEmpty)
         }
     }
 }
@@ -175,7 +191,7 @@ struct GameDetail: View {
         GlassEffectContainer(spacing:12) {
         VStack(alignment:.leading,spacing:12) {
             HStack(alignment:.top,spacing:12) {
-                GameCover(game:game,library:store.libraryURL).frame(width:64,height:64).clipShape(RoundedRectangle(cornerRadius:12)).accessibilityHidden(true)
+                GameCover(game:game,library:store.libraryURL).frame(width:64,height:64).clipShape(RoundedRectangle(cornerRadius:12)).accessibilityHidden(true).coverMenu(game)
                 VStack(alignment:.leading,spacing:6) {
                     Text(game.name).font(.headline).lineLimit(3).fixedSize(horizontal:false,vertical:true)
                     Text(displayedVersion).font(.callout).foregroundStyle(.secondary)
@@ -212,23 +228,24 @@ struct GameDetail: View {
             }
             DisclosureGroup(isExpanded:$detailsExpanded) {
                 VStack(alignment:.leading,spacing:10) {
-                    HStack(alignment:.top,spacing:16) {
-                        GameDetailField(title:"Title ID",value:game.id,monospaced:true)
-                        if game.ready==true {GameDetailField(title:"当前运行版本",value:displayedVersion)}
+                    Grid(alignment:.leadingFirstTextBaseline,horizontalSpacing:12,verticalSpacing:8) {
+                        detailsRow("Title ID",game.titleId ?? game.id,monospaced:true)
+                        detailsRow("源文件",sourceSummary,help:sourceNames.joined(separator:"\n"))
+                        let engine = game.offlineEngineStatus
+                        let revisions = [engine?.builtRevision,engine?.updateRevision].compactMap { $0 }
+                        detailsRow("引擎",engine.map { "nxnative " + $0.revisionSummary } ?? "—",
+                                   help:revisions.joined(separator:" → "))
+                        if game.ready == true {
+                            detailsRow("当前运行版本",displayedVersion)
+                        }
                     }
                     if let engine = game.offlineEngineStatus {
-                        let fullRevisions = [engine.builtRevision,engine.updateRevision].compactMap { $0 }
-                        GameDetailField(title:"nxnative",value:engine.revisionSummary,monospaced:engine.builtRevision != nil)
-                            .help(fullRevisions.joined(separator:" → "))
                         if engine.change == .update, let highlight = engine.highlight {
                             Text(highlight).font(.caption).foregroundStyle(.secondary)
                         }
                         if let comparison = engine.comparisonURL {
                             Link(L("比较 nxnative 修订版本"), destination:comparison).font(.caption)
                         }
-                    }
-                    if game.sourcesOnNAS == true {
-                        Label(L("源文件位于 NAS"),systemImage:"externaldrive").font(.caption).foregroundStyle(.secondary)
                     }
                     if !(game.missing ?? []).isEmpty {
                         Label(L("准备条件未满足"),systemImage:"exclamationmark.triangle").font(.subheadline).foregroundStyle(.orange)
@@ -302,6 +319,29 @@ struct GameDetail: View {
             Button(L("确认清理"),role:.destructive){store.clean(game,kind:cleanKind)}
         } message:{Text(L("仅处理托管副本；原始文件、存档和上次成功的运行版本保留。其他游戏仍在引用的共享文件会保留。"))}
     }
+    private var sourceNames: [String] {
+        var seen = Set<String>()
+        return game.packages.compactMap { package in
+            guard !package.path.isEmpty, seen.insert(package.path).inserted else { return nil }
+            if let name = package.sourceFilename, !name.isEmpty { return name }
+            return URL(fileURLWithPath:package.path).lastPathComponent
+        }
+    }
+
+    private var sourceSummary: String {
+        if game.sourcesOnNAS == true { return L("源文件位于 NAS") }
+        guard let first = sourceNames.first else { return "—" }
+        return sourceNames.count == 1 ? first : String(format:L("%d 个源文件"),sourceNames.count)
+    }
+
+    private func detailsRow(_ title: String, _ value: String, monospaced: Bool = false, help: String = "") -> some View {
+        GridRow {
+            Text(L(title)).foregroundStyle(.secondary)
+            Text(value).font(monospaced ? .callout.monospaced() : .callout)
+                .textSelection(.enabled).help(help)
+        }.font(.callout)
+    }
+
     private var displayedVersion:String {
         if (game.ready==true || game.archived==true),let version=game.runtimeVersionLabel {return version}
         return game.display.isEmpty ? L("版本待识别") : game.display
@@ -419,17 +459,6 @@ struct GameDetail: View {
         .modifier(GameToolCardStyle())
     }
     private var toolDivider:some View {Divider().padding(.leading,44)}
-}
-private struct GameDetailField:View {
-    let title:String
-    let value:String
-    var monospaced=false
-    var body:some View {
-        VStack(alignment:.leading,spacing:4) {
-            Text(L(title)).font(.caption.weight(.medium)).foregroundStyle(.secondary)
-            Text(value).font(monospaced ? .callout.monospaced().weight(.medium) : .callout.weight(.medium)).textSelection(.enabled)
-        }.frame(maxWidth:.infinity,alignment:.leading)
-    }
 }
 private struct GameToolCardStyle:ViewModifier {
     func body(content:Content)->some View {
@@ -656,12 +685,16 @@ struct SettingsView: View {
                     }
                     Divider()
                     Toggle(L("导入后自动准备支持的游戏"),isOn:Binding(get:{store.prepareAfterImport},set:{store.prepareAfterImport=$0})).toggleStyle(.switch).controlSize(.small)
+                    Toggle(L("自动下载缺失的封面"),isOn:Binding(get:{store.downloadCovers},set:{store.downloadCovers=$0}))
+                        .toggleStyle(.switch).controlSize(.small)
+                        .help(L("从公开标题索引和 Nintendo CDN 获取缺失的封面。"))
                     Toggle(L("重新准备成功后删除旧构建"),
                            isOn:Binding(get:{store.removeOldBuildsAfterRebuild},set:{store.removeOldBuildsAfterRebuild=$0}))
                         .toggleStyle(.switch).controlSize(.small)
                         .help(L("仅删除被本次重新准备替换的运行版本。若要保留旧版本以便回退，请关闭此选项。"))
                 }
             }
+            StorageSettingsPanel().id([store.preferences.libraryId, store.preferences.library])
             GlassPanel {
                 HStack {
                     Label(L("运行与构建环境"),systemImage:"cpu").font(.headline)
@@ -873,7 +906,7 @@ struct EnvironmentSetupView: View {
             CompactDisclosure(title:"安装其他环境",symbol:"questionmark.circle") {
                 Text(L("先准备 Mac 运行环境。需要 Apple Silicon、macOS 26 或更新系统、完整 Xcode 和 Metal 编译组件。检查通过后再导入玩家内容。"))
                 Text(L("1. 获取完整 Xcode，打开一次，完成许可与初始组件安装。\n2. 选择 Xcode.app 并重新检查，缺少 Metal 时点击安装。\n3. 展开每项“安装与修复方法”查看具体步骤，全部通过后继续。"))
-                Text(L("Python、Python 扩展、.NET 运行时、SPIRV-Cross、Zstandard 与 nxnative 随应用提供。首次准备工具无需单独下载引擎或安装 .NET SDK。"))
+                Text(L("Python、Python 扩展、SPIRV-Cross、Zstandard 与 nxnative 随应用提供。首次准备工具无需单独下载引擎或安装 .NET SDK。"))
             }.font(.caption).foregroundStyle(.secondary)
         }
     }
@@ -970,15 +1003,16 @@ struct GameLanguagePicker: View {
     private var selection: Binding<String> {
         Binding(get:{
             if let gameId { return store.gameLanguageOverride(for:gameId)?.rawValue ?? "" }
-            return store.defaultGameLanguage.rawValue
+            return store.defaultGameLanguageOverride?.rawValue ?? ""
         },set:{ value in
             if let gameId { store.setGameLanguage(GameLanguage(rawValue:value),for:gameId) }
-            else if let language=GameLanguage(rawValue:value) { store.defaultGameLanguage=language }
+            else { store.defaultGameLanguageOverride = GameLanguage(rawValue:value) }
         })
     }
     private var picker: some View {
         Picker(L(gameId == nil ? "默认游戏语言" : "启动语言"),selection:selection) {
             if gameId != nil { Text(L("跟随默认（\(store.defaultGameLanguage.name)）")).tag("") }
+            else { Text(L("跟随系统（\(GameLanguage.systemDefault().name)）")).tag("") }
             ForEach(GameLanguage.allCases) { language in Text(language.name).tag(language.rawValue) }
         }.pickerStyle(.menu).id("game-language-"+(gameId ?? "default")+"-"+Localization.language)
     }

@@ -64,6 +64,14 @@ The SDK's movie library (`movie::Decoder`, `movie::Extractor`), which the host t
 - **Check:** `t_movie_avc` checks both output types. Wargroove's intro writes 1920 × 1080 NVN textures, plays its AAC audio and proceeds to the menu.
 - **Found on:** [Wargroove 2.1.7](../../dm/games/01000F0002BB6000/README.md).
 
+### Output format includes `frame-rate`
+
+- **Symptom:** a movie freezes forever on its first frame after decoding begins.
+- **Cause:** `movie::Decoder::Configure` ignored the input `MediaData`'s `frame-rate` key, and `md_format` (`GetOutputFormat` / `GetOutputBufferFormat`) never set `frame-rate`. Luca System's `MoviePlayer::Play` (`main+0x22440c` in Stella of The End) reads `frame-rate` from `GetOutputFormat`'s `MediaData` and computes its frame interval as `1000.0f / (float)fps`; with the key absent (`0`), the interval became `+Inf` and presentation never advanced past frame 1.
+- **Fix:** `h_movie_Configure` (`hle_movie.c`) reads `frame-rate` from the configure `MediaData` via `md_g_find_i32` (resetting to 0 when omitted or non-positive), and `md_format` writes `frame-rate` on video output formats via `md_g_set_i32` (falling back to `30` when unset, matching Tegra OMX's default video port rate). Audio decoders do not emit `frame-rate`.
+- **Check:** `t_movie_avc` (`frame_rate_format`) verifies `Configure` → `GetOutputFormat` / `GetOutputBufferFormat` propagation (60, 24), default 30 when omitted or zero, and omission on audio decoders.
+- **Found on:** [Stella of The End](../../dm/games/01007200201C8000/README.md) ([PR #1674](https://github.com/seedds/nxnative/pull/1674)) and [Summer Pockets REFLECTION BLUE](../../dm/games/0100273013ECA000/README.md) ([PR #1677](https://github.com/seedds/nxnative/pull/1677)).
+
 ### `nv12-colorspace` picks the game's YUV matrix
 
 - **Symptom:** a movie decodes and its sound plays, but the picture is black: `DM_MOVIE_TRACE=1` shows pictures coming out, the pass dump shows the two planes uploaded and one quad drawn, and the uniform block of the conversion shader (`DM_NVN_CBDUMP`) is all zeros.
@@ -204,6 +212,13 @@ The SDK's movie library (`movie::Decoder`, `movie::Extractor`), which the host t
 - **Found on:** [Catherine: Full Body](../../dm/games/0100BF00112C0000/README.md) (1.0.1a, CRI Sofdec2, H.264 High, NV12).
 - **Check:** `t_movie_avc` (`dm/host/tests`) runs the drain through `md_pump` with synthetic pictures, with all output slots free and with two, and checks the SPS reader (POC types, scaling lists, chroma formats, truncated input). The game's `smoke.tsv` lets its intro finish without a skip press. On the Mac from a fresh save, the host before this fix never closed the intro's decoder in 180 s; the drain alone (with the old reorder depth of 4) and the drain with POC type 2's depth of 0 both had all 1,141 pictures out and the decoder closed, and the latter's screenshot shows Golden Playhouse.
 - **Open:** CRI hands the decoder zero timestamps. B-picture ordering now works for frame-coded POC type 0 streams including adaptive/long-term reference marking ([H.264 B-frames with adaptive marking and zero timestamps](#h264-b-frames-with-adaptive-marking-and-zero-timestamps)), and remains unavailable only for field pictures or POC type 1. Catherine's later story movies and its movies on the iPhone have not been checked one by one.
+
+### Unreal carries a negative frame interval into the next movie
+
+- **Symptom:** a movie following a short clip stays black while subtitles advance. The player acquires every video output but never calls `GetOutputBuffer` for a picture. Holding Plus still skips it.
+- **Cause:** Unreal's Switch player uses the difference between consecutive picture timestamps to join loops. Its output handler also counted the empty end-of-stream marker. Subtracting the last picture's time from the marker's zero wrote a negative interval into a variable shared across movies. The next movie added it to the first timestamp, which wrapped to a large unsigned value. The fetch loop waits for the playback clock to pass that value.
+- **Fix:** the engine rule in [engine_patches.py](../../dm/tools/engine_patches.py) locates the `AcquireOutputBufferIndex` output handler structurally. It queues end markers via the existing raw timestamp path, leaving the picture clock alone. This works around the engine's bookkeeping bug and preserves the decoder's [separate end marker](#no-picture-carries-the-end-of-stream-flag).
+- **Found on:** [Travis Strikes Again: No More Heroes](../../dm/games/010011600C946000/README.md#movies).
 
 ## Output slots
 

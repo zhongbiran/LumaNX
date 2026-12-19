@@ -204,6 +204,65 @@ static void test_ownership_and_timeouts(void) {
     }
 }
 
+// Guest pthreads have no enclosing @autoreleasepool; vkMapMemory calls MTLBuffer.contents (NS_RETURNS_INNER_POINTER -> objc_retainAutorelease),
+// which without an internal @autoreleasepool in h_vkMapMemory keeps every mapped transient VkDeviceMemory buffer alive until thread exit.
+static int g_map_still_alive;
+static void *map_memory_lifetime_thread(void *arg) {
+    (void)arg;
+    for (int i = 0; i < 16; i++) {
+        VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = 65536, .memoryTypeIndex = 1};
+        VkDeviceMemory m = NULL;
+        VkResult r = h_vkAllocateMemory(&g_device, &ai, NULL, &m);
+        CHECK(r == VK_SUCCESS && m, "vkAllocateMemory failed: %d", r);
+        if (r != VK_SUCCESS || !m) break;
+        void *p = NULL;
+        r = h_vkMapMemory(&g_device, m, 0, VK_WHOLE_SIZE, 0, &p);
+        CHECK(r == VK_SUCCESS && p, "vkMapMemory failed: %d", r);
+        __weak id<MTLBuffer> weak_buf = m->buf;
+        h_vkUnmapMemory(&g_device, m);
+        h_vkFreeMemory(&g_device, m, NULL);
+        if (weak_buf != nil) g_map_still_alive++;
+    }
+    return NULL;
+}
+
+static void test_map_memory_lifetime(void) {
+    g_map_still_alive = 0;
+    pthread_t th;
+    CHECK(!pthread_create(&th, NULL, map_memory_lifetime_thread, NULL), "spawn map memory lifetime thread");
+    pthread_join(th, NULL);
+    CHECK(g_map_still_alive == 0, "%d of 16 mapped VkDeviceMemory buffers stayed alive after vkFreeMemory on a guest pthread", g_map_still_alive);
+}
+
+static void test_present_modes_and_mailbox(void) {
+    uint32_t n = 0;
+    CHECK(h_vkGetPhysicalDeviceSurfacePresentModesKHR(NULL, NULL, &n, NULL) == VK_SUCCESS && n == 2,
+          "present modes count query returns 2 modes (got %u)", n);
+    VkPresentModeKHR one = VK_PRESENT_MODE_IMMEDIATE_KHR;
+    uint32_t k = 1;
+    CHECK(h_vkGetPhysicalDeviceSurfacePresentModesKHR(NULL, NULL, &k, &one) == VK_INCOMPLETE && k == 1 && one == VK_PRESENT_MODE_FIFO_KHR,
+          "partial present mode query returns VK_INCOMPLETE with FIFO first");
+    VkPresentModeKHR modes[4] = {0};
+    k = 4;
+    CHECK(h_vkGetPhysicalDeviceSurfacePresentModesKHR(NULL, NULL, &k, modes) == VK_SUCCESS && k == 2 &&
+          modes[0] == VK_PRESENT_MODE_FIFO_KHR && modes[1] == VK_PRESENT_MODE_MAILBOX_KHR,
+          "full present mode query returns FIFO and MAILBOX");
+    @autoreleasepool {
+        VkSwapchainCreateInfoKHR ci = {.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, .minImageCount = 3, .imageFormat = VK_FORMAT_B8G8R8A8_UNORM,
+                                       .imageExtent = {64, 32}, .imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, .preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,
+                                       .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, .presentMode = VK_PRESENT_MODE_MAILBOX_KHR};
+        VkSwapchainKHR sc = NULL;
+        CHECK(h_vkCreateSwapchainKHR(&g_device, &ci, NULL, &sc) == VK_SUCCESS && sc && sc->n == 3, "create 3-image MAILBOX swapchain");
+        if (sc) {
+            uint32_t idx = 99;
+            CHECK(h_vkAcquireNextImageKHR(&g_device, sc, UINT64_MAX, NULL, NULL, &idx) == VK_SUCCESS && idx < sc->n, "acquire on MAILBOX swapchain");
+            VkPresentInfoKHR pi = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .swapchainCount = 1, .pSwapchains = &sc, .pImageIndices = &idx};
+            CHECK(h_vkQueuePresentKHR(NULL, &pi) == VK_SUCCESS, "present on MAILBOX swapchain");
+            h_vkDestroySwapchainKHR(&g_device, sc, NULL);
+        }
+    }
+}
+
 int main(void) {
     static __weak id<MTLTexture> weak[CYCLES][4];
     @autoreleasepool {
@@ -211,7 +270,9 @@ int main(void) {
         g_test_layer = [CAMetalLayer layer]; g_test_layer.device = (__bridge id<MTLDevice>)mtl_device(); g_test_layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
         g_test_layer.framebufferOnly = NO; g_test_layer.drawableSize = CGSizeMake(64, 32);
     }
+    test_present_modes_and_mailbox();
     test_ownership_and_timeouts();
+    test_map_memory_lifetime();
     int ticks_before = atomic_load(&g_vk_frame_ticks);
     for (int c = 0; c < CYCLES; c++) one_cycle(weak[c]);
     CHECK(atomic_load(&g_vk_frame_ticks) == ticks_before + CYCLES * FRAMES,

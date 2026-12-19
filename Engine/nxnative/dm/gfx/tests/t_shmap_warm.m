@@ -312,16 +312,88 @@ int main(void) { @autoreleasepool {
     pad_ok.k.cfmt[0] = MTLPixelFormatBGRA8Unorm; pad_ok.k.samples = 1; pad_ok.k.blend_en = 1; pad_ok.k.chmask = 0xf;
     pad_ok.k.blend[0] = bs; pad_ok.k.blend[0].pad = 0;
     pad_dirty = pad_ok; pad_dirty.k.blend[0].pad = 0x91a5;
-    pad_bad = pad_ok; pad_bad.k.pso_pad = 1;
-    char h_ok[sizeof(pso_skey) * 2 + 1], h_dirty[sizeof(pso_skey) * 2 + 1], h_bad[sizeof(pso_skey) * 2 + 1], h_mbad[sizeof(pso_skey) * 2 + 1];
-    pso_skey_hex(&pad_ok, h_ok); pso_skey_hex(&pad_dirty, h_dirty); pso_skey_hex(&pad_bad, h_bad);
-    pso_skey msk_bad = msk; msk_bad.k.pso_pad = 1; pso_skey_hex(&msk_bad, h_mbad);
+    pad_bad = pad_ok; pad_bad.k.bias_clamp = 4;
+    pso_skey pad_bad_sb = pad_ok; pad_bad_sb.k.sb_checked = 2;
+    char h_ok[sizeof(pso_skey) * 2 + 1], h_dirty[sizeof(pso_skey) * 2 + 1], h_bad[sizeof(pso_skey) * 2 + 1], h_bad_sb[sizeof(pso_skey) * 2 + 1], h_mbad[sizeof(pso_skey) * 2 + 1];
+    pso_skey_hex(&pad_ok, h_ok); pso_skey_hex(&pad_dirty, h_dirty); pso_skey_hex(&pad_bad, h_bad); pso_skey_hex(&pad_bad_sb, h_bad_sb);
+    pso_skey msk_bad = msk; msk_bad.k.bias_clamp = 1; pso_skey_hex(&msk_bad, h_mbad);
     NSString *pad_tsv = [dir stringByAppendingPathComponent:@"pso_pad.tsv"];
     put(dir, @"pso_pad.tsv",
-        [NSString stringWithFormat:@"R\t%s\nR\t%s\nR\t%s\nM\t-\t%s\n", h_ok, h_dirty, h_bad, h_mbad]);
+        [NSString stringWithFormat:@"R\t%s\nR\t%s\nR\t%s\nR\t%s\nM\t-\t%s\n", h_ok, h_dirty, h_bad, h_bad_sb, h_mbad]);
     cap_lines = cap_skipped = 0;
     cap_tasks = warm_parse_cap(@[pad_tsv], 0, &cap_lines, &cap_skipped);
-    EXPECT_EQ("warm_parse accepts clean row, deduplicates dirty blend_st.pad, and rejects non-zero pso_pad R and M rows", 1, cap_lines);
+    EXPECT_EQ("warm_parse accepts clean row, deduplicates dirty blend_st.pad, and rejects invalid bias_clamp/sb_checked R and M rows", 1, cap_lines);
+
+    // Pair-grouping boundaries (#3561): live launches reset same-pair R bucketing at file boundaries and every WARM_PAIR_WINDOW
+    // accepted rows so late community-manifest state variants cannot hoist ahead of pso_user.tsv or early-game shaders.
+    {
+        g_shmap[@"2222222222222222"] = @"vertex";
+        pso_skey ra1 = {0}, ra2 = {0}, ra3 = {0};
+        strcpy(ra1.vs, "1111111111111111_b"); ra1.vs_stage = 0;
+        strcpy(ra1.fs, "cccccccccccccccc_b"); ra1.fs_stage = 1;
+        ra1.k.cfmt[0] = MTLPixelFormatBGRA8Unorm; ra1.k.samples = 1; ra1.k.chmask = 0xf;
+        ra2 = ra1; ra2.k.chmask = 0x7;
+        ra3 = ra1; ra3.k.chmask = 0x3;
+        char ha1[sizeof(pso_skey) * 2 + 1], ha2[sizeof(pso_skey) * 2 + 1], ha3[sizeof(pso_skey) * 2 + 1];
+        pso_skey_hex(&ra1, ha1); pso_skey_hex(&ra2, ha2); pso_skey_hex(&ra3, ha3);
+
+        NSString *u_pair = [dir stringByAppendingPathComponent:@"pair_user.tsv"];
+        NSString *s_pair = [dir stringByAppendingPathComponent:@"pair_seed.tsv"];
+        put(dir, @"pair_user.tsv", [NSString stringWithFormat:@"R\t%s\nC\t4444444444444444_b\n", ha1]);
+        put(dir, @"pair_seed.tsv", [NSString stringWithFormat:@"R\t%s\nR\t%s\n", ha1, ha2]);   // ha1 duplicate + ha2 new variant
+
+        g_pre_tool = 0;
+        cap_lines = cap_skipped = 0;
+        cap_tasks = warm_parse_cap(@[u_pair, s_pair], 0, &cap_lines, &cap_skipped);
+        EXPECT_EQ("live warm_parse_cap keeps exact-row dedup across files", 3, cap_lines);
+        EXPECT_EQ("live warm_parse_cap does not hoist seed R variants into pso_user.tsv tasks", 1,
+                  cap_tasks.count == 3 &&
+                  cap_tasks[0]->kind == 1 && cap_tasks[0]->rs.count == 1 &&
+                  cap_tasks[1]->kind == 2 && [cap_tasks[1]->key isEqualToString:@"4444444444444444_b"] &&
+                  cap_tasks[2]->kind == 1 && cap_tasks[2]->rs.count == 1);
+
+        g_pre_tool = 1;
+        cap_lines = cap_skipped = 0;
+        cap_tasks = warm_parse_cap(@[u_pair, s_pair], 0, &cap_lines, &cap_skipped);
+        EXPECT_EQ("offline prebuild tool keeps cross-file pair grouping", 1,
+                  cap_lines == 3 && cap_tasks.count == 2 &&
+                  cap_tasks[0]->kind == 1 && cap_tasks[0]->rs.count == 2 &&
+                  cap_tasks[1]->kind == 2);
+        g_pre_tool = 0;
+
+        // Within one file: rows within WARM_PAIR_WINDOW coalesce, while a row past the window starts a new task.
+        NSMutableString *win_txt = [NSMutableString stringWithFormat:@"R\t%s\nR\t%s\n", ha1, ha2];
+        pso_skey rb = {0};
+        strcpy(rb.vs, "2222222222222222_b"); rb.vs_stage = 0;
+        strcpy(rb.fs, "cccccccccccccccc_b"); rb.fs_stage = 1;
+        rb.k.cfmt[0] = MTLPixelFormatBGRA8Unorm; rb.k.samples = 1; rb.k.chmask = 0xf;
+        char hb[sizeof(pso_skey) * 2 + 1];
+        for (int i = 0; i < WARM_PAIR_WINDOW - 2; i++) {
+            rb.k.stream[0].stride = (uint32_t)(i + 1) * 4;
+            pso_skey_hex(&rb, hb);
+            [win_txt appendFormat:@"R\t%s\n", hb];
+        }
+        [win_txt appendFormat:@"R\t%s\n", ha3];
+        NSString *win_tsv = [dir stringByAppendingPathComponent:@"pair_win.tsv"];
+        put(dir, @"pair_win.tsv", win_txt);
+
+        cap_lines = cap_skipped = 0;
+        cap_tasks = warm_parse_cap(@[win_tsv], 0, &cap_lines, &cap_skipped);
+        EXPECT_EQ("live warm_parse_cap accepts all rows across pair window", WARM_PAIR_WINDOW + 1, cap_lines);
+        EXPECT_EQ("live warm_parse_cap groups same-window R rows and splits past WARM_PAIR_WINDOW", 1,
+                  cap_tasks.count == 3 &&
+                  cap_tasks[0]->kind == 1 && [cap_tasks[0]->vkey isEqualToString:@"1111111111111111_b"] && cap_tasks[0]->rs.count == 2 &&
+                  cap_tasks[1]->kind == 1 && [cap_tasks[1]->vkey isEqualToString:@"2222222222222222_b"] && (long)cap_tasks[1]->rs.count == WARM_PAIR_WINDOW - 2 &&
+                  cap_tasks[2]->kind == 1 && [cap_tasks[2]->vkey isEqualToString:@"1111111111111111_b"] && cap_tasks[2]->rs.count == 1);
+
+        g_pre_tool = 1;
+        cap_lines = cap_skipped = 0;
+        cap_tasks = warm_parse_cap(@[win_tsv], 0, &cap_lines, &cap_skipped);
+        EXPECT_EQ("offline prebuild tool keeps whole-manifest pair grouping past WARM_PAIR_WINDOW", 1,
+                  cap_lines == WARM_PAIR_WINDOW + 1 && cap_tasks.count == 2 &&
+                  cap_tasks[0]->kind == 1 && cap_tasks[0]->rs.count == 3);
+        g_pre_tool = 0;
+    }
     unsetenv("DM_PSO_WARM_MAX");
 
     // Memory headroom and OS pressure budget checks (independent of DM_PSO_WARM_MAX)

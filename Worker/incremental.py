@@ -130,6 +130,7 @@ class Graph:
         self.source=Path(source);self.root=Path(root);self.game=game;self.tools=tools
         self.strategy=strategy;self.target=target;self.profile=None;self.decoder=False
         self.groups={k:{} for k in ('reader','rewrite','shader','host','execution','profile','other')}
+        title_id = game.get('titleId',game['id'])
         for path in sorted(self.source.rglob('*')):
             if not path.is_file(): continue
             rel=path.relative_to(self.source).as_posix();parts=Path(rel).parts
@@ -145,7 +146,7 @@ class Graph:
                 groups=['host','execution']
                 if path.name=='controller_native.h': groups=['host']
                 if path.name=='dmsh_abi.h': groups.append('shader')
-            elif rel.startswith(f'dm/games/{game["id"]}/'): groups=['profile']
+            elif rel.startswith(f'dm/games/{title_id}/'): groups=['profile']
             elif rel.startswith('dm/games/'):
                 groups=['profile'] if len(parts)==3 else []  # shared profile reader/guesser, not other games
             elif rel.startswith('dm/third_party/'): groups=['host','execution','shader']
@@ -156,11 +157,11 @@ class Graph:
             elif rel.startswith('dm/ios/'): groups=[]
             else: groups=['other']
             for group in groups: self.groups[group][rel]=digest(path)
-        profile=self.source/'dm/games'/game['id']
+        profile=self.source/'dm/games'/title_id
         self.registered_rows=self.rows(profile/'game.tsv')
         # game.tsv is projected by stage. Generated shader tables are outputs,
         # never source dependencies of their own producer.
-        self.groups['profile'].pop(f'dm/games/{game["id"]}/game.tsv',None)
+        self.groups['profile'].pop(f'dm/games/{title_id}/game.tsv',None)
         for rel in list(self.groups['profile']):
             if Path(rel).name in ('c1_full.tsv','cb_extent.tsv','dmsh_chain.h'): del self.groups['profile'][rel]
         self.profile_keys={
@@ -329,12 +330,13 @@ def legacy_keys(c, root, game, target):
     if ready.get('fingerprint')!=fp or not isinstance(ready.get('files'),dict): return {}
     from engine import source_hash
     if not source.is_dir() or source_hash(source)!=ready.get('snapshotHash'): return {}
-    # .NET embeds build-location information in nx_extract.dll. A new private
-    # path alone changes its bytes, although its verified source is identical.
-    # Track its source, compiler and LibHac instead of that incidental DLL hash.
+    # .NET embeds build-location information in nx_extract.dll (legacy) or the
+    # native binary. Track its source, compiler and verified reader artifact.
     library=source.parent/'tools/nx_extract/LibHac.dll'
-    if not library.is_file() or digest(library)!=ready.get('files',{}).get('tools/nx_extract/LibHac.dll'): return {}
-    tools=tools|dict(readerLibrary=digest(library),readerSDK=ready.get('sdk',''))
+    reader_file=library if library.is_file() else source.parent/'tools/nx_extract/nx_extract'
+    rel='tools/nx_extract/'+reader_file.name
+    if not reader_file.is_file() or digest(reader_file)!=ready.get('files',{}).get(rel): return {}
+    tools=tools|dict(readerLibrary=digest(reader_file),readerSDK=ready.get('sdk',''))
     graph=Graph(source,root,game,tools,strategy,target)
     saved=checkpoints(root/'checkpoints.json')
     return {name:graph.key(name,saved) for name in saved}

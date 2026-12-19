@@ -108,9 +108,12 @@ final class WorkerOutput: @unchecked Sendable {
             savePreferences()
         }
     }
+    var defaultGameLanguageOverride: GameLanguage? {
+        get { preferences.gameLanguage.flatMap(GameLanguage.init(rawValue:)) }
+        set { preferences.gameLanguage = newValue?.rawValue; savePreferences() }
+    }
     var defaultGameLanguage: GameLanguage {
-        get { GameLanguage(rawValue:preferences.gameLanguage ?? "") ?? .simplifiedChinese }
-        set { preferences.gameLanguage = newValue.rawValue; savePreferences() }
+        defaultGameLanguageOverride ?? GameLanguage.systemDefault()
     }
     func gameLanguageOverride(for id:String) -> GameLanguage? {
         preferences.gameLanguages?[id].flatMap(GameLanguage.init(rawValue:))
@@ -353,7 +356,7 @@ final class WorkerOutput: @unchecked Sendable {
         p.allowedContentTypes = ["nsp","xci","nsz","xcz","nup"].compactMap { UTType(filenameExtension:$0) }
         if p.runModal() == .OK { addGames(p.urls) }
     }
-    func addGames(_ urls: [URL], previousSelections: [String:[String]] = [:]) {
+    func addGames(_ urls: [URL], previousSelections: [String:[String]] = [:], previousIndependentNups: [String:Bool] = [:]) {
         guard !urls.isEmpty else { return }
         guard !scanningImports, importReview == nil,
               importPrerequisitesReady(requiresKeys:false) else { return }
@@ -362,21 +365,25 @@ final class WorkerOutput: @unchecked Sendable {
         worker("scanImport",extra:["paths":urls.map(\.path)]) { result in
             guard libraryId == self.preferences.libraryId,
                   let entries = Self.decode([ImportPreviewEntry].self,result["entries"]) else { return }
-            self.importReview = ImportReview(libraryId:libraryId, entries:entries, previousSelections:previousSelections)
+            self.importReview = ImportReview(libraryId:libraryId, entries:entries, previousSelections:previousSelections,
+                                             previousIndependentNups:previousIndependentNups)
         }
     }
 
-    func confirmImport(_ review: ImportReview, paths: Set<String>, prepare: Bool, nupSelections: [String:[String]] = [:]) {
+    func confirmImport(_ review: ImportReview, paths: Set<String>, prepare: Bool, nupSelections: [String:[String]] = [:], independentNups: [String:Bool] = [:]) {
         guard importReview?.id == review.id, review.libraryId == preferences.libraryId else { return }
         let selected = review.entries.filter { paths.contains($0.path) && $0.error == nil }
         guard !selected.isEmpty else { return }
+        guard independentNups.allSatisfy({ path, copySave in
+            selected.contains { $0.path == path && $0.allowsIndependentInstall == true && (!copySave || $0.canCopySave == true) }
+        }) else { return }
         importReview = nil
         guard importPrerequisitesReady(requiresKeys:selected.contains { $0.requiresKeys }) else { return }
-        importGames(selected.map { URL(fileURLWithPath:$0.path) },libraryId:review.libraryId,prepare:prepare,nupSelections:nupSelections)
+        importGames(selected.map { URL(fileURLWithPath:$0.path) },libraryId:review.libraryId,prepare:prepare,nupSelections:nupSelections,independentNups:independentNups)
     }
-    private func importGames(_ urls:[URL],libraryId:String,prepare:Bool,nupSelections:[String:[String]] = [:]) {
+    private func importGames(_ urls:[URL],libraryId:String,prepare:Bool,nupSelections:[String:[String]],independentNups:[String:Bool]) {
         selection = "tasks"
-        worker("import",extra:["paths":urls.map(\.path),"nupSelections":nupSelections]) { result in
+        worker("import",extra:["paths":urls.map(\.path),"nupSelections":nupSelections,"independentNups":independentNups]) { result in
             guard libraryId == self.preferences.libraryId else { return }
             let ids = Set((result["imports"] as? [[String:Any]] ?? []).compactMap { item in item["duplicate"] as? Bool == false ? item["id"] as? String : nil })
             self.refresh {
@@ -397,6 +404,42 @@ final class WorkerOutput: @unchecked Sendable {
             }
         }
     }
+    private var attemptedCovers: [String:Set<String>] = [:]
+
+    var downloadCovers: Bool {
+        get { preferences.downloadCovers == true }
+        set {
+            preferences.downloadCovers = newValue
+            savePreferences()
+            if newValue { attemptedCovers.removeAll(); fetchMissingCovers() }
+        }
+    }
+
+    func chooseCover(_ game: Game) {
+        let panel = NSOpenPanel()
+        panel.title = L("选择封面图片")
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowedContentTypes = [.png,.jpeg]
+        panel.prompt = L("选择")
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        worker("replaceCover",extra:["gameId":game.id,"path":url.path],visible:false) { _ in self.refresh() }
+    }
+
+    private func fetchMissingCovers() {
+        guard downloadCovers, !preferences.library.isEmpty else { return }
+        let library = preferences.library
+        let ids = Set(games.filter { ($0.cover ?? "").isEmpty }.map(\.id))
+            .subtracting(attemptedCovers[library,default:[]])
+        guard !ids.isEmpty else { return }
+        attemptedCovers[library,default:[]].formUnion(ids)
+        worker("fetchCovers",extra:["ids":ids.sorted(),"enabled":true],visible:false) { result in
+            if self.preferences.library == library, let found = result["fetched"] as? [String], !found.isEmpty {
+                self.refresh()
+            }
+        }
+    }
+
     func refresh(completion: (() -> Void)? = nil) {
         guard !preferences.library.isEmpty else { return }
         let libraryId = preferences.libraryId
@@ -414,6 +457,7 @@ final class WorkerOutput: @unchecked Sendable {
                 self.tasks.sort { ($0.started ?? 0) > ($1.started ?? 0) }
             }
             if self.selectedGame == nil { self.selectedGame = self.games.first?.id }
+            self.fetchMissingCovers()
             completion?()
         }
     }
@@ -422,6 +466,10 @@ final class WorkerOutput: @unchecked Sendable {
         return try? JSONDecoder().decode(type,from:d)
     }
     @discardableResult func worker(_ operation: String, extra: [String:Any] = [:], visible: Bool = true, completion: (([String:Any])->Void)? = nil) -> String {
+        worker(operation, extra:extra, visible:visible, onFinish:nil, completion:completion)
+    }
+
+    @discardableResult func worker(_ operation: String, extra: [String:Any] = [:], visible: Bool = true, onFinish: (() -> Void)?, completion: (([String:Any])->Void)? = nil) -> String {
         let id = UUID().uuidString.lowercased()
         if operation=="catalog" {catalogWorkers+=1}
         var req: [String:Any] = ["schema":1,"taskId":id,"operation":operation,"privateRoot":privateRoot.path,"resources":resources.path,"engineDir":preferences.engineDir ?? "","library":preferences.library.isEmpty ? privateRoot.appendingPathComponent("unconfigured").path : preferences.library,"libraryId":preferences.libraryId,"developerDir":preferences.developerDir,"parentPid":ProcessInfo.processInfo.processIdentifier]
@@ -466,6 +514,7 @@ final class WorkerOutput: @unchecked Sendable {
                     if operation == "preflight" { self.failEnvironmentBootstrap(output.errorText.isEmpty ? "工作进程已退出。可重试并验证完成阶段。" : output.errorText) }
                 }
                 self.callbacks[id] = nil
+                onFinish?()
                 if self.executionTask == id {
                     self.executionTask = nil
                     if !["prepareEngine","installMetal","uninstallMetal"].contains(operation) { self.startNext() }
@@ -479,7 +528,7 @@ final class WorkerOutput: @unchecked Sendable {
                 // The stdout reader enqueues every event before it leaves the group.
                 streams.notify(queue: .main) { MainActor.assumeIsolated { finish(status) } }
             }
-            if visible { tasks.insert(.init(id:id,operation:operation,state:"running",gameId:extra["gameId"] as? String,started:Date().timeIntervalSince1970,outputPath:extra["outputPath"] as? String,conversion:Self.decode(ConversionJob.self,extra["conversion"]),importPaths:operation == "import" ? extra["paths"] as? [String] : nil,nupSelections:extra["nupSelections"] as? [String:[String]],backupId:extra["backupId"] as? String,releaseId:extra["releaseId"] as? String,libraryId:preferences.libraryId),at:0) }
+            if visible { tasks.insert(.init(id:id,operation:operation,state:"running",gameId:extra["gameId"] as? String,started:Date().timeIntervalSince1970,outputPath:extra["outputPath"] as? String,conversion:Self.decode(ConversionJob.self,extra["conversion"]),importPaths:operation == "import" ? extra["paths"] as? [String] : nil,nupSelections:extra["nupSelections"] as? [String:[String]],independentNups:extra["independentNups"] as? [String:Bool],backupId:extra["backupId"] as? String,releaseId:extra["releaseId"] as? String,libraryId:preferences.libraryId),at:0) }
             callbacks[id] = completion; processes[id] = process
             try process.run()
             workerIdentities[id] = TaskSuspension.identity(process.processIdentifier)
@@ -521,6 +570,7 @@ final class WorkerOutput: @unchecked Sendable {
             try? FileManager.default.removeItem(at:file)
             if operation == "preflight" { failEnvironmentBootstrap(error.localizedDescription) }
             DispatchQueue.main.async {
+                onFinish?()
                 if self.executionTask==id {self.executionTask=nil;self.startNext()}
                 if operation == "import" {self.startNext()}
             }
@@ -660,9 +710,11 @@ final class WorkerOutput: @unchecked Sendable {
             guard !suspension.hasPendingCleanup else { error = "Unable to resume the task. Please retry Resume."; return }
             suspensions[task.id] = nil
             if tasks[index].state == "paused" { tasks[index].state = "running" }
-        } else if let identity = workerIdentities[task.id] {
+        } else {
             let suspension = TaskSuspension()
             do {
+                // A worker that has just exited is finished by its termination handler.
+                guard let identity = try workerIdentity(task.id) else { return }
                 try suspension.guardAgainstAppExit(python:pythonExecutable(),script:resources.appendingPathComponent("Worker/task_pause_guardian.py"),root:identity)
                 try suspension.pause(identity)
             } catch {
@@ -681,13 +733,32 @@ final class WorkerOutput: @unchecked Sendable {
         persistTask(tasks[index])
     }
 
+    /// The worker launcher execs into Python.app right after `run()`, which advances the
+    /// kernel's PID generation, so refresh the token before using it. Returns nil when the
+    /// worker has exited, and throws when it is running but can't be confirmed as the original.
+    private func workerIdentity(_ id: String) throws -> TaskSuspension.Identity? {
+        guard let process = processes[id], process.isRunning else { return nil }
+        guard let saved = workerIdentities[id], process.processIdentifier == saved.pid,
+              let live = TaskSuspension.current(saved) else {
+            if TaskSuspension.hasExited(process.processIdentifier) { return nil }
+            throw POSIXError(.ESRCH)
+        }
+        workerIdentities[id] = live
+        return live
+    }
+
     private func stopWorker(_ id: String) throws {
         if let suspension = suspensions[id] {
             try suspension.cancel()
             guard !suspension.hasPendingCleanup else { throw POSIXError(.EAGAIN) }
             suspensions[id] = nil
-        } else if let identity = workerIdentities[id] {
-            try TaskSuspension.signal(identity,SIGTERM)
+        } else {
+            // The worker can exec between the refresh and the signal, so refresh again if refused.
+            for _ in 0..<3 {
+                guard let identity = try workerIdentity(id) else { return }
+                if try TaskSuspension.signal(identity,SIGTERM) { return }
+            }
+            throw POSIXError(.ESRCH)
         }
     }
 
@@ -706,7 +777,8 @@ final class WorkerOutput: @unchecked Sendable {
     func retry(_ task: TaskRecord) {
         if task.operation != "convertFiles",let libraryId=task.libraryId,libraryId != preferences.libraryId {error="请切换回任务所属游戏库后重试。";return}
         if task.operation == "convertFiles",let conversion=task.conversion {startConversion(conversion);return}
-        if task.operation == "import",let paths=task.importPaths {addGames(paths.map {URL(fileURLWithPath:$0)},previousSelections:task.nupSelections ?? [:]);return}
+        if task.operation == "import",let paths=task.importPaths {addGames(paths.map {URL(fileURLWithPath:$0)},previousSelections:task.nupSelections ?? [:],
+                previousIndependentNups:task.independentNups ?? [:]);return}
         guard let game = games.first(where:{$0.id == task.gameId}) else { return }
         if ["compressAssets","uncompressAssets"].contains(task.operation) {setAssetCompression(game,enabled:task.operation=="compressAssets");return}
         if ["archiveGame","publishNAS"].contains(task.operation) {

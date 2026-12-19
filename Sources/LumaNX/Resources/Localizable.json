@@ -1548,10 +1548,6 @@
     "en": "Dark"
   },
   {
-    "source": ".NET 10 运行时",
-    "en": ".NET 10 runtime"
-  },
-  {
     "source": "Metal 图形设备",
     "en": "Metal graphics device"
   },
@@ -1582,10 +1578,6 @@
   {
     "source": "先完成 Xcode 初始设置，再点击“安装 Metal 编译组件”。下载由 Apple 管理；完成后重新检查。",
     "en": "Finish Xcode initial setup, then click Install Metal compiler. Apple manages the download; check again when it finishes."
-  },
-  {
-    "source": "内置 .NET 10 运行时不可用",
-    "en": "The bundled .NET 10 runtime is unavailable"
   },
   {
     "source": "内置 Python",
@@ -1822,10 +1814,6 @@
   {
     "source": "Python {0} · 应用内置",
     "en": "Python {0} · Bundled with the app"
-  },
-  {
-    "source": "Microsoft.NETCore.App {0} · 应用内置",
-    "en": "Microsoft.NETCore.App {0} · Bundled with the app"
   },
   {
     "source": "打开所选 Xcode，完成许可及必需系统组件设置。若已完成，可先退出并重新打开璃游，或点击“重新检查”。仍未通过时查看下方诊断；确需手动初始化时，先阅读并同意 Xcode 许可再执行修复命令，它会安装系统组件并接受许可。",
@@ -3224,8 +3212,8 @@
     "en": "Native controllers: Switch Pro A / Xbox A / PS cross → game A, with no configuration."
   },
   {
-    "source": "Python、Python 扩展、.NET 运行时、SPIRV-Cross、Zstandard 与 nxnative 随应用提供。首次准备工具无需单独下载引擎或安装 .NET SDK。",
-    "en": "Python, extensions, .NET runtime, SPIRV-Cross, Zstandard and nxnative are included. Initial tool preparation needs no separate engine download or .NET SDK."
+    "source": "Python、Python 扩展、SPIRV-Cross、Zstandard 与 nxnative 随应用提供。首次准备工具无需单独下载引擎或安装 .NET SDK。",
+    "en": "Python, extensions, SPIRV-Cross, Zstandard and nxnative are included. Initial tool preparation needs no separate engine download or .NET SDK."
   },
   {
     "source": "当前引擎未声明 DM_INPUT_CONFIG 支持。自定义映射仅保存，键鼠使用引擎默认操作；原生手柄自动识别不受影响。",
@@ -4138,5 +4126,205 @@
   {
     "source": "传输",
     "en": "Transfer"
+  },
+  {
+    "source": "版本 %@ 已在游戏库中。",
+    "en": "Version %@ is already in the library."
+  },
+  {
+    "source": "所选版本 %@ 早于已有版本 %@。",
+    "en": "Selected version %@ is older than existing version %@."
+  },
+  {
+    "source": "源文件",
+    "en": "Source files"
+  },
+  {
+    "source": "引擎副本",
+    "en": "Engine snapshots"
+  },
+  {
+    "source": "日志与任务记录",
+    "en": "Logs and task history"
+  },
+  {
+    "source": "其他",
+    "en": "Other"
+  },
+  {
+    "source": "未引用的构建缓存",
+    "en": "Unreferenced build cache"
+  },
+  {
+    "source": "旧引擎副本",
+    "en": "Older engine snapshots"
+  },
+  {
+    "source": "旧的自动存档备份",
+    "en": "Older automatic save backups"
+  },
+  {
+    "source": "旧日志",
+    "en": "Old logs"
+  },
+  {
+    "source": "旧任务记录",
+    "en": "Old task records"
+  },
+  {
+    "source": "选择游戏库后可查看存储空间。",
+    "en": "Select a game library to view storage usage."
+  },
+  {
+    "source": "无法读取存储空间。",
+    "en": "Could not read storage usage."
+  },
+  {
+    "source": "正在计算存储空间…",
+    "en": "Calculating storage usage…"
+  },
+  {
+    "source": "重新计算",
+    "en": "Recalculate"
+  },
+  {
+    "source": "合计",
+    "en": "Total"
+  },
+  {
+    "source": "游戏库磁盘可用",
+    "en": "Available on library disk"
+  },
+  {
+    "source": "磁盘占用为估算值，APFS 克隆的共享空间计入一次。",
+    "en": "Usage is estimated. Shared APFS clone space is counted once."
+  },
+  {
+    "source": "部分内容无法读取，清理预览可能不完整。",
+    "en": "Some items could not be read. The cleanup preview may be incomplete."
+  },
+  {
+    "source": "清理预览 · 预计可释放 %@",
+    "en": "Cleanup preview · About %@ reclaimable"
+  },
+  {
+    "source": "清理预览 · 未找到可释放空间",
+    "en": "Cleanup preview · No reclaimable space found"
+  },
+  {
+    "source": "自动下载缺失的封面",
+    "en": "Automatically download missing covers"
+  },
+  {
+    "source": "从公开标题索引和 Nintendo CDN 获取缺失的封面。",
+    "en": "Fetch missing art from a public title index and Nintendo’s CDN."
+  },
+  {
+    "source": "引擎",
+    "en": "Engine"
+  },
+  {
+    "source": "%d 个源文件",
+    "en": "%d source files"
+  },
+  {
+    "source": "跟随系统（{0}）",
+    "en": "Follow system ({0})"
+  },
+  {
+    "source": "从现有安装复制一次存档",
+    "en": "Copy saves from the existing installation once"
+  },
+  {
+    "source": "独立安装",
+    "en": "Separate installation"
+  },
+  {
+    "source": "无效的独立安装选择。",
+    "en": "Invalid separate installation selection."
+  },
+  {
+    "source": "无法为此 NUP 创建独立安装。请重新扫描。",
+    "en": "Could not create a separate installation for this NUP. Scan it again."
+  },
+  {
+    "source": "独立安装已有存档。",
+    "en": "The separate installation already has saves."
+  },
+  {
+    "source": "请重新导入此独立安装的 NUP 源文件。",
+    "en": "Reimport the NUP source for this separate installation."
+  },
+  {
+    "source": "独立安装需要支持生成版本配置的引擎。",
+    "en": "Separate installations require an engine that can derive a game profile."
+  },
+  {
+    "source": "更换封面…",
+    "en": "Change Cover…"
+  },
+  {
+    "source": "选择封面图片",
+    "en": "Choose Cover Image"
+  },
+  {
+    "source": "找不到此游戏。",
+    "en": "Game not found."
+  },
+  {
+    "source": "请选择小于 12 MB 的图片文件。",
+    "en": "Choose an image file smaller than 12 MB."
+  },
+  {
+    "source": "无法读取此图片。请选择 JPEG 或 PNG 文件。",
+    "en": "Could not read this image. Choose a JPEG or PNG file."
+  },
+  {
+    "source": "找不到此游戏对应的准备记录，无法安全地只更新图标组件。",
+    "en": "Could not find the preparation record for this game to safely refresh only the icon host."
+  },
+  {
+    "source": "游戏准备记录与运行版本不匹配，无法安全地只更新图标组件。",
+    "en": "The preparation record does not match the installed runtime; cannot safely refresh only the icon host."
+  },
+  {
+    "source": "找不到原运行版本对应的引擎源码，无法安全更新宿主。",
+    "en": "Could not find the engine source for the existing runtime to safely update the host."
+  },
+  {
+    "source": "原运行版本的引擎源码校验失败，未改动当前游戏。",
+    "en": "Engine source verification failed for the existing runtime; the game was left unchanged."
+  },
+  {
+    "source": "引擎版本除 Dock 图标补丁外还有其他变化；为保护游戏兼容性，请重新准备游戏。",
+    "en": "The engine changed beyond the Dock icon patch; re-prepare the game to preserve compatibility."
+  },
+  {
+    "source": "当前准备目录的着色器链与已安装游戏不同，未改动当前游戏。",
+    "en": "The preparation directory's shader chain differs from the installed game; the game was left unchanged."
+  },
+  {
+    "source": "找不到游戏使用的派生版本配置。",
+    "en": "Could not find the derived profile used by this game."
+  },
+  {
+    "source": "当前游戏版本与准备目录不一致，未改动当前游戏。",
+    "en": "The installed game version does not match the preparation directory; the game was left unchanged."
+  },
+  {
+    "source": "检查游戏运行版本",
+    "en": "Checking game runtime"
+  },
+  {
+    "source": "只更新游戏图标组件",
+    "en": "Refreshing game icon host"
+  },
+  {
+    "source": "游戏图标更新失败，继续使用旧运行文件。",
+    "en": "Failed to refresh the game icon host; continuing with the existing runtime."
+  },
+  {
+    "source": "查看本任务阶段和日志；图标更新不会重编译游戏着色器。",
+    "en": "Check this task's stage and logs; refreshing the icon host does not rebuild game shaders."
   }
 ]

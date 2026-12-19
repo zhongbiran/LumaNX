@@ -23,7 +23,7 @@ from unittest.mock import patch
 TOOLS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TOOLS))
 from nso_asm import ADRP, ADDI, B, NOP
-from nso_match import Image, MatchError, resolve, validate
+from nso_match import Image, MatchError, locator_searches, resolve, validate
 
 MOV = 0xaa1703e0  # mov x0, x23
 ADD = 0x914012e0  # add x0, x23, #0x4000
@@ -100,6 +100,14 @@ class Matching(unittest.TestCase):
     def setUp(self):
         self.original = image({0x100: caller(0x100, 0x500), 0x500: [0xd2800020, RET]})
         self.rule = Image(self.original, 0x2000).recipe(0x108, 'e00317aa', 'e0124091', 'heap')
+
+    def test_locator_searches(self):
+        module = SimpleNamespace(image=b'\xff' + bytes(23), text_end=20, functions={12: 20, 4: 8})
+        fn_of, scan_words = locator_searches(module)
+        # The first byte match is unaligned. Aligned matches overlap, including one in the unwind gap.
+        self.assertEqual(scan_words((0, 0)), [4, 8, 12])
+        self.assertEqual([fn_of(pc) for pc in (0, 4, 8, 12, 16, 20)],
+                         [None, (4, 8), None, (12, 20), (12, 20), None])
 
     def test_relocated_function_callee_and_data_addresses(self):
         new = image({0x800: caller(0x800, 0x1200, 0x2980), 0x1200: [0xd2800020, RET]})
@@ -581,7 +589,7 @@ class Matching(unittest.TestCase):
                 'def renderer(ctx):\n'
                 '    if ctx.state:\n'
                 '        ctx.render_scale = 1\n'
-                '        ctx.capabilities.add("SCREEN_ASPECT")\n'
+                '        ctx.capabilities.add("DYNAMIC_RESOLUTION")\n'
                 f'STUBS = {{{build_id!r}: renderer}}\n'
             )
             out = root / 'out'; out.mkdir()
@@ -591,7 +599,7 @@ class Matching(unittest.TestCase):
             fixups = (out / 'main.fixups.tsv').read_text()
             self.assertNotIn('FPS_STATE_OFF', fixups)
             self.assertNotIn('RENDER_SCALE', fixups)
-            self.assertNotIn('SCREEN_ASPECT', fixups)
+            self.assertNotIn('DYNAMIC_RESOLUTION', fixups)
             self.assertIn('[RED] frame step', r.stdout + r.stderr)
 
     def test_profile_match_stubs_runs_multiple_named_groups(self):
@@ -1091,16 +1099,28 @@ class Patches(unittest.TestCase):
                 validate(dict(rule, calls=bad_calls))
 
     def test_image_anchored_cut_locate(self):
-        img = image({0x200: [MOV, RET]})
+        img = image({0x200: [MOV, RET], 0x300: [MOV, RET]})
         rule = {'name': 'located cut', 'locate': lambda m: (0x200, [(0, 'e00317aa', 'e0031faa', 'clear')])}
         got = resolve(img, 0x2000, [rule], lambda _: None)
         self.assertEqual([c[:3] for c in got], [(0x200, 'e00317aa', 'e0031faa')])
 
-        # Must return a verified unwind function start and a (start, cuts) pair.
+        # Multi-function list return applies all verified functions atomically.
+        multi = {'name': 'located pair', 'locate': lambda m: [
+            (0x200, [(0, 'e00317aa', 'e0031faa', 'clear 1')]),
+            (0x300, [(0, 'e00317aa', 'e0031faa', 'clear 2')]),
+        ]}
+        got_multi = resolve(img, 0x2000, [multi], lambda _: None)
+        self.assertEqual([c[:3] for c in got_multi], [(0x200, 'e00317aa', 'e0031faa'), (0x300, 'e00317aa', 'e0031faa')])
+
+        # Must return verified distinct unwind functions and valid cuts.
         for bad_fn, pat in (
             (lambda m: 0x200, 'must return'),
+            (lambda m: [], 'must return'),
             (lambda m: (0x204, [(0, 'c0035fd6', '1f2003d5', 'bad')]), 'not a verified unwind function'),
             (lambda m: (0x200, []), 'no cuts'),
+            (lambda m: [(0x200, [(0, 'e00317aa', 'e0031faa', 'a')]), (0x200, [(0, 'e00317aa', 'e0031faa', 'b')])], 'more than once'),
+            (lambda m: [(0x200, [(0, 'e00317aa', 'e0031faa', 'a')]), (0x304, [(0, 'c0035fd6', '1f2003d5', 'b')])], 'not a verified unwind function'),
+            (lambda m: [(0x200, [(0, 'e00317aa', 'e0031faa', 'a')]), (0x300, [(0, '1f2003d5', 'e0031faa', 'b')])], 'original bytes differ'),
         ):
             with self.assertRaisesRegex(MatchError, pat):
                 Image(img, 0x2000).match_patch({'name': 'bad', 'locate': bad_fn})
@@ -1113,6 +1133,49 @@ class Patches(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 validate(bad_rule)
+
+    def test_image_shares_lazy_text_view(self):
+        from nso_match import Function, locate_stub, locate_stubs
+        img = image({0x200: [MOV, RET], 0x300: [MOV, RET]})
+        mod = Image(img, 0x2000)
+        self.assertIsNone(mod._text)
+        fn1 = Function(mod, 0x200, [])
+        fn2 = Function(mod, 0x300, [])
+        # Constructing Function does not force a full .text copy until accessed.
+        self.assertIsNone(mod._text)
+        self.assertIs(fn1.text, mod.text)
+        self.assertIs(fn2.text, mod.text)
+        self.assertIs(fn1.text.obj, fn2.text.obj)
+        # Reusing an Image across resolve / locate_stub / locate_stubs shares mod._text.
+        got = resolve(mod, 0x2000, [{'name': 'located cut', 'locate': lambda m: (0x200, [(0, 'e00317aa', 'e0031faa', 'clear')])}], lambda _: None)
+        self.assertEqual([c[:3] for c in got], [(0x200, 'e00317aa', 'e0031faa')])
+        fs = locate_stub(mod, 0x2000, [{'name': 'step', 'locate': lambda m: (0x200, 'ok'), 'stub': lambda ctx: None, 'reviewed': ['ok']}], lambda _: None)
+        assert fs is not None
+        self.assertEqual(fs[1:], (0x200, {}, 'ok'))
+        st = locate_stubs(mod, 0x2000, [{'name': 'stub', 'locate': lambda m: (0x300, 'ok'), 'stub': lambda ctx: None, 'reviewed': ['ok']}], lambda _: None)
+        self.assertEqual(st[0][1:], (0x300, {}, 'ok'))
+        # Test helpers built via Image.__new__(Image) or duck-typed mocks lazily expose .text.
+        bare = Image.__new__(Image)
+        bare.image, bare.text_end, bare.functions = img, 0x2000, {0x200: 0x208}
+        self.assertEqual(Function(bare, 0x200, []).text[0x200 // 4], MOV)
+        mock = SimpleNamespace(image=img, text_end=0x2000, functions={0x200: 0x208})
+        self.assertEqual(Function(mock, 0x200, []).text[0x200 // 4], MOV)
+
+    def test_dynamic_multiword_cuts_refuse_interior_branch(self):
+        # Structural locate and calls multi-word cuts reject an interior branch target even when fps_60 is False.
+        b_to_mid = ((0x208 - 0x200) // 4) & 0x3ffffff | 0x14000000   # b 0x208 (interior of 0x204..0x20c cut)
+        img = image({0x200: [b_to_mid, MOV, NOP, RET]})
+        loc_rule = {'name': 'located 2w', 'locate': lambda m: (0x200, [(4, 'e00317aa1f2003d5', '1f2003d51f2003d5', 'two words')])}
+        with self.assertRaisesRegex(MatchError, 'branch targets interior of cut'):
+            Image(img, 0x2000).match_patch(loc_rule)
+        # Fingerprint-matched multi-word rules without fps_60 hash internal branches and may still span adjacent blocks.
+        fp_rule = Image(img, 0x2000).patch_recipe([(0x204, 'e00317aa1f2003d5', '1f2003d51f2003d5', 'two words')], 'fp 2w')
+        self.assertEqual([c[0] for c in Image(img, 0x2000).match_patch(fp_rule)], [0x204])
+        # Direct calls + find multi-word cut refuses interior branches as well.
+        calls_img = image_with(imported('_ZN1a1fEv'), 0x200, [B(0x200, 0x1800) | 0x80000000, B(0x204, 0x20c), MOV, NOP, RET])
+        calls_rule = {'name': 'calls 2w', 'calls': '_ZN1a1fEv', 'find': lambda fn: [(8, 'e00317aa1f2003d5', '1f2003d51f2003d5', 'two words')]}
+        with self.assertRaisesRegex(MatchError, 'branch targets interior of cut'):
+            Image(calls_img, 0x2000).match_patch(calls_rule)
 
 
 if __name__ == '__main__': unittest.main()
